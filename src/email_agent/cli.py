@@ -37,7 +37,7 @@ def main(
 
 
 def _open_mailbox(path: Path) -> MailProvider:
-    """Open the mailbox at `path`. The only place that picks a provider implementation."""
+    """Open the fixture mailbox at `path`, for commands that take `--mailbox`, not a config."""
     return FixtureProvider(path)
 
 
