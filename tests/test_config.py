@@ -93,7 +93,7 @@ def test_the_model_factory_makes_a_claude_client_for_the_configured_model(
     make_claude = ClaudeClient.__init__
 
     def recording(self, model, **options):
-        made_for.append(model)
+        made_for.append((model, options))
         make_claude(self, model, **options)
 
     monkeypatch.setattr(ClaudeClient, '__init__', recording)
@@ -102,7 +102,7 @@ def test_the_model_factory_makes_a_claude_client_for_the_configured_model(
     client = make_model_client(config.models.agent)
 
     assert isinstance(client, ClaudeClient)
-    assert made_for == ['claude-sonnet-5-5']
+    assert made_for == [('claude-sonnet-5-5', {})]  # and the client's own max_tokens
 
 
 def test_the_model_factory_still_needs_the_key_from_the_environment(
@@ -138,8 +138,41 @@ def test_the_example_config_opens_the_fixture_mailbox_with_claude(contract_mailb
     )
 
 
+def test_a_relative_config_path_still_gives_an_absolute_mailbox_path(contract_mailbox, monkeypatch):
+    repo = EXAMPLE.parent.parent
+    monkeypatch.chdir(repo)
+    config = load_config(Path('examples') / 'config.toml')
+    monkeypatch.chdir(repo / 'src')  # moving later must not move the mailbox
+
+    assert config.mail.path.is_absolute()
+    assert open_mailbox(config.mail).list_unread() == (
+        FixtureProvider(contract_mailbox).list_unread()
+    )
+
+
+def test_a_mailbox_path_may_start_from_the_home_folder(contract_mailbox, tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    shutil.copytree(contract_mailbox, tmp_path / 'mailbox')
+    (tmp_path / 'setup').mkdir()
+
+    config = load_config(write(tmp_path / 'setup', config_text('~/mailbox')))
+
+    assert config.mail.path.resolve() == (tmp_path / 'mailbox').resolve()
+
+
 def test_a_missing_config_file_is_named(tmp_path):
     path = tmp_path / 'nowhere.toml'
+
+    assert str(path) in str(config_error(path))
+
+
+@pytest.mark.parametrize('kind', ['a-folder', 'not-utf-8'])
+def test_a_config_that_cannot_be_read_as_text_is_named(tmp_path, kind):
+    path = tmp_path / 'config.toml'
+    if kind == 'a-folder':
+        path.mkdir()
+    else:
+        path.write_bytes(b"[mail]\nprovider = '\xff'\n")
 
     assert str(path) in str(config_error(path))
 
@@ -191,11 +224,26 @@ VALID_AGENT = "[models.agent]\nprovider = 'claude'\nmodel = 'claude-opus-5-5'\n"
             ['models.agent.model'],
             id='blank-model',
         ),
+        pytest.param(
+            VALID_MAIL + VALID_AGENT.replace("'claude-opus-5-5'", "'   '"),
+            ['models.agent.model'],
+            id='whitespace-model',
+        ),
         pytest.param(VALID_AGENT, ['mail'], id='missing-mail'),
         pytest.param(
             VALID_MAIL.replace('{mailbox}', 'no-such-mailbox') + VALID_AGENT,
             ['mail.path', 'no-such-mailbox'],
             id='missing-mailbox',
+        ),
+        pytest.param(
+            VALID_MAIL.replace('{mailbox}', '') + VALID_AGENT,  # would be the config's folder
+            ['mail.path'],
+            id='blank-mailbox-path',
+        ),
+        pytest.param(
+            VALID_MAIL.replace('{mailbox}', '{mailbox}/messages.json') + VALID_AGENT,
+            ['mail.path', 'messages.json'],
+            id='mailbox-is-a-file',
         ),
     ],
 )
