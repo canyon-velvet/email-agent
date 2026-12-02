@@ -1,7 +1,8 @@
 # An example run config: the fixture mailbox and Claude. Copy it, then edit the copy.
 #
-# Paths are relative to this file. The API key never goes here: set ANTHROPIC_API_KEY
-# in the environment instead (see the README).
+# Paths are relative to this file, so fix `path` if your copy lives in another folder.
+# The API key never goes here: set ANTHROPIC_API_KEY in the environment instead (see
+# the README).
 
 [mail]
 provider = "fixture"                            # the only provider so far; Gmail comes later
