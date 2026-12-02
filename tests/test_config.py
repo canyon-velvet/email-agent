@@ -135,7 +135,7 @@ def test_the_example_config_opens_the_fixture_mailbox_with_claude(contract_mailb
     )
     assert (config.models.agent.provider, config.models.agent.model) == (
         'claude',
-        'claude-opus-5-5',
+        'claude-haiku-5-5',
     )
 
 
