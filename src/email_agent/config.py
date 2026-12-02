@@ -122,8 +122,13 @@ def load_config(path: Path) -> Config:
         raise ConfigError(f'{path} has problems:\n{problems}') from None
 
     # An absolute path stays as it is; a blank one would be the config's own folder.
-    mailbox = (path.parent / config.mail.path.expanduser()).resolve()
-    if not (mailbox / 'messages.json').is_file():
+    mailbox = path.parent / config.mail.path
+    try:
+        mailbox = (path.parent / config.mail.path.expanduser()).resolve()
+        found = (mailbox / 'messages.json').is_file()
+    except (OSError, RuntimeError, ValueError):  # ~nosuchuser, a symlink loop, a NUL, no access
+        found = False
+    if not found:
         raise ConfigError(f'{path}: mail.path: no fixture mailbox (messages.json) at {mailbox}')
     config.mail.path = mailbox
     return config

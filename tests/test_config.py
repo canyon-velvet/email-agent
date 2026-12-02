@@ -1,6 +1,7 @@
 """The run config: one TOML file picks the mailbox and each role's model (#14)."""
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -166,13 +167,18 @@ def test_a_missing_config_file_is_named(tmp_path):
     assert str(path) in str(config_error(path))
 
 
-@pytest.mark.parametrize('kind', ['a-folder', 'not-utf-8'])
+@pytest.mark.parametrize('kind', ['a-folder', 'not-utf-8', 'no-permission'])
 def test_a_config_that_cannot_be_read_as_text_is_named(tmp_path, kind):
     path = tmp_path / 'config.toml'
     if kind == 'a-folder':
         path.mkdir()
-    else:
+    elif kind == 'not-utf-8':
         path.write_bytes(b"[mail]\nprovider = '\xff'\n")
+    else:
+        if os.geteuid() == 0:
+            pytest.skip('root can read any file')
+        path.write_text('[mail]\n')
+        path.chmod(0)
 
     assert str(path) in str(config_error(path))
 
@@ -244,6 +250,11 @@ VALID_AGENT = "[models.agent]\nprovider = 'claude'\nmodel = 'claude-opus-5-5'\n"
             VALID_MAIL.replace('{mailbox}', '{mailbox}/messages.json') + VALID_AGENT,
             ['mail.path', 'messages.json'],
             id='mailbox-is-a-file',
+        ),
+        pytest.param(
+            VALID_MAIL.replace('{mailbox}', '~nosuchuser-xyz/mailbox') + VALID_AGENT,
+            ['mail.path', 'nosuchuser-xyz'],  # '~name' is that user's home: a slash forgotten
+            id='unknown-home',
         ),
     ],
 )
