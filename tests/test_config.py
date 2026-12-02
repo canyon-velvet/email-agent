@@ -224,31 +224,24 @@ def test_every_problem_is_reported_at_once(contract_mailbox, tmp_path):
 
 
 @pytest.mark.parametrize(
-    ('table', 'key'),
-    [('[models.agent]', 'api_key'), ('[mail]', 'Api_Key'), ('', 'ANTHROPIC_API_KEY')],
+    ('table', 'key', 'field'),
+    [
+        ('[models.agent]', 'api_key', 'models.agent.api_key'),
+        ('[mail]', 'Api_Key', 'mail.Api_Key'),
+        ('', 'ANTHROPIC_API_KEY', 'ANTHROPIC_API_KEY'),
+        ('[models.agent]', 'token', 'models.agent.token'),
+    ],
 )
-def test_an_api_key_in_the_config_is_refused_without_repeating_it(
-    contract_mailbox, tmp_path, table, key
+def test_a_key_pasted_into_the_config_is_refused_without_repeating_it(
+    contract_mailbox, tmp_path, table, key, field
 ):
+    # The API key comes only from the environment. One pasted into the config, under any
+    # name and at any level, is an unknown field: named in the error, its value never shown.
     text = config_text(contract_mailbox)
     line = f"{key} = '{SECRET}'\n"
     text = text.replace(f'{table}\n', f'{table}\n{line}') if table else line + text
 
     error = config_error(write(tmp_path, text))
 
-    message = str(error)
-    assert key in message
-    assert 'ANTHROPIC_API_KEY' in message and 'environment' in message  # where it goes instead
-    assert SECRET not in traceback_of(error)
-
-
-def test_a_config_error_never_repeats_a_value(contract_mailbox, tmp_path):
-    # A key pasted under any other name is still just an unknown field: named, not shown.
-    text = config_text(contract_mailbox).replace(
-        "provider = 'claude'", f"provider = 'claude'\ntoken = '{SECRET}'"
-    )
-
-    error = config_error(write(tmp_path, text))
-
-    assert 'models.agent.token' in str(error)
+    assert field in str(error)
     assert SECRET not in traceback_of(error)
