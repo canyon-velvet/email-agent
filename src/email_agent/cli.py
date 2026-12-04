@@ -1,14 +1,19 @@
 """Command-line entry point for email-agent."""
 
 import json
+import textwrap
 from importlib import metadata
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
+from email_agent.config import ConfigError, load_config, make_model_client, open_mailbox
 from email_agent.mail import FixtureProvider, MailProvider, MessageNotFoundError
-from email_agent.trace import RunNotFoundError, read_trace
+from email_agent.model import ModelError
+from email_agent.router import ModelRouter, RoutingError
+from email_agent.trace import RunNotFoundError, read_trace, start_run
+from email_agent.triage import run_triage
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 
@@ -105,3 +110,52 @@ def trace(
         for event in events:
             payload = json.dumps(event.payload, ensure_ascii=False)
             typer.echo(f'{event.seq}  {event.timestamp}  {event.type}  {payload}')
+
+
+@app.command()
+def triage(
+    config_path: Annotated[
+        Path,
+        typer.Option('--config', help='The run config: which mailbox, and which model.'),
+    ],
+    trace_dir: Annotated[
+        Path,
+        typer.Option('--trace-dir', help='Write the run to this directory.'),
+    ] = Path('traces'),
+) -> None:
+    """Triage the unread mail: the model reads each message and acts on it."""
+    try:
+        config = load_config(config_path)
+        mailbox = open_mailbox(config.mail)
+        client = make_model_client(config.models.agent)
+    except (ConfigError, ModelError) as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(code=1) from None
+
+    trace = start_run(trace_dir)
+    try:
+        run = run_triage(mailbox, ModelRouter({client.destination: client}), trace)
+    except RoutingError as e:  # e.g. real email with only a cloud model
+        typer.echo(str(e), err=True)
+        raise typer.Exit(code=1) from None
+    except ModelError as e:  # failed mid-run: the trace shows how far it got
+        typer.echo(str(e), err=True)
+        typer.echo(f'Run ID: {trace.run_id}', err=True)
+        raise typer.Exit(code=1) from None
+
+    if run.result.text:
+        typer.echo(run.result.text)
+        typer.echo()
+    if not run.changes:
+        typer.echo('No changes.')
+    for change in run.changes:
+        subject = mailbox.get_message(change.message_id).subject or '(no subject)'
+        labels = [f'+{name}' for name in change.added] + [f'-{name}' for name in change.removed]
+        typer.echo(f'{change.message_id}  {subject}  {" ".join(labels)}')
+        for draft in change.drafts:
+            typer.echo(textwrap.indent(f'draft: {draft.body}', '    '))
+    typer.echo(f'Run ID: {trace.run_id}')
+
+    if run.result.status != 'end_turn':
+        typer.echo(f'The run stopped early: {run.result.status}', err=True)
+        raise typer.Exit(code=1)

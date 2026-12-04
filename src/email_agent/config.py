@@ -7,7 +7,7 @@ path = "tests/fixtures/mailboxes/contract"   # relative to this file
 
 [models.agent]
 provider = "claude"
-model = "claude-opus-5-5"
+model = "claude-haiku-5-5"
 ```
 
 Unknown keys are errors at every level, so a typo can't be silently ignored. Secrets
