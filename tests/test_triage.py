@@ -204,6 +204,14 @@ def test_a_multi_line_draft_is_shown_whole_under_its_message(triage):
         assert out.index(invoice) < out.index(line) < out.index('Run ID:')
 
 
+def test_a_message_with_no_subject_says_so(triage):
+    model = CloudScript([wants(call('c1', 'star_email', message_id=SAM)), says('Done.')])
+
+    result = triage(model)
+
+    assert '(no subject)' in line_with(SAM, result.stdout)
+
+
 def test_a_run_that_changes_nothing_says_so(triage):
     result = triage(CloudScript([says('Nothing needed doing.')]))
 

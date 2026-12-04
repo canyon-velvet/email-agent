@@ -149,7 +149,7 @@ def triage(
     if not run.changes:
         typer.echo('No changes.')
     for change in run.changes:
-        subject = mailbox.get_message(change.message_id).subject
+        subject = mailbox.get_message(change.message_id).subject or '(no subject)'
         labels = [f'+{name}' for name in change.added] + [f'-{name}' for name in change.removed]
         typer.echo(f'{change.message_id}  {subject}  {" ".join(labels)}')
         for draft in change.drafts:
