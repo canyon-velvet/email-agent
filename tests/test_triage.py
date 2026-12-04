@@ -23,6 +23,7 @@ from email_agent.model import (
     ModelReply,
     ModelRequest,
     ScriptedModelClient,
+    ScriptExhaustedError,
     StopReason,
     ToolCall,
     Usage,
@@ -30,6 +31,7 @@ from email_agent.model import (
 )
 from email_agent.prompts import TRIAGE_SYSTEM_PROMPT, TRIAGE_TASK
 from email_agent.router import Destination, ModelRouter
+from email_agent.tools import MAIL_TOOLS
 from email_agent.trace import read_trace, start_run
 from email_agent.triage import MessageChange, mailbox_changes, run_triage
 
@@ -55,17 +57,16 @@ class CloudScript(ScriptedModelClient):
     destination: Destination = 'cloud'
 
 
-class RateLimited:
-    """A cloud model that fails every request, as Claude does when rate-limited."""
-
-    destination: Destination = 'cloud'
-
-    def __init__(self) -> None:
-        self.requests: list[ModelRequest] = []
+class RateLimitedAfter(CloudScript):
+    """A cloud model that replies as scripted, then fails as Claude does when rate-limited."""
 
     def complete(self, request: ModelRequest) -> ModelReply:
-        self.requests.append(request)
-        raise ModelRateLimitError('Claude API error 429: slow down (request ID req_429)')
+        try:
+            return super().complete(request)
+        except ScriptExhaustedError:
+            raise ModelRateLimitError(
+                'Claude API error 429: slow down (request ID req_429)'
+            ) from None
 
 
 def call(id: str, name: str, **arguments) -> ToolCall:
@@ -123,7 +124,8 @@ def triage(config_file, tmp_path, monkeypatch):
 
 
 def printed_run_id(output: str) -> str:
-    found = re.search(r'Run ID: (\S+)', output)
+    # Anchored: a summary or draft that mentions "Run ID: x" mid-line isn't the run ID.
+    found = re.search(r'^Run ID: (\S+)$', output, re.MULTILINE)
     assert found, f'no run ID in:\n{output}'
     return found.group(1)
 
@@ -153,7 +155,8 @@ def test_triage_prints_the_summary_the_changes_and_the_run_id(triage, tmp_path):
     assert SUBJECTS[INVOICE] in invoice and '+Finance' in invoice
     draft = line_with(HOLDING_REPLY, out)
     assert 'draft' in draft.lower()
-    assert out.index(invoice) < out.index(draft)  # under its message
+    lines = out.splitlines()
+    assert lines[lines.index(invoice) + 1] == draft  # right under its message
     assert SAM not in out  # unchanged messages aren't listed
     assert 'No changes' not in out
     run_id = printed_run_id(out)
@@ -181,6 +184,24 @@ def test_the_run_uses_the_triage_prompt_and_is_routed_as_synthetic(triage, tmp_p
     events = read_trace(tmp_path / 'traces', printed_run_id(result.stdout))
     tags = {e.payload['tag'] for e in events if e.type == 'model_request'}
     assert tags == {'synthetic'}  # fixture mail may go to the cloud model
+
+
+def test_a_multi_line_draft_is_shown_whole_under_its_message(triage):
+    body = 'Hi Bob,\n\nThanks for the invoice.\nI will follow up.'
+    model = CloudScript(
+        [wants(call('c1', 'draft_reply', message_id=INVOICE, body=body)), says('Done.')]
+    )
+
+    result = triage(model)
+
+    assert result.exit_code == 0, result.output
+    out = result.stdout
+    invoice = line_with(INVOICE, out)  # a draft is a change, even with no label change
+    assert 'draft' in line_with('Hi Bob,', out).lower()
+    for text in ('Thanks for the invoice.', 'I will follow up.'):
+        line = line_with(text, out)
+        assert line.startswith(' ')  # indented, so it reads as part of the draft
+        assert out.index(invoice) < out.index(line) < out.index('Run ID:')
 
 
 def test_a_run_that_changes_nothing_says_so(triage):
@@ -227,7 +248,7 @@ def test_real_email_with_only_a_cloud_model_is_refused_before_any_request(
 
 
 def test_a_model_failure_mid_run_says_what_happened_and_keeps_the_trace(triage, tmp_path):
-    model = RateLimited()
+    model = RateLimitedAfter([wants(call('c1', 'star_email', message_id=LUNCH))])
 
     result = triage(model)
 
@@ -235,7 +256,18 @@ def test_a_model_failure_mid_run_says_what_happened_and_keeps_the_trace(triage, 
     assert isinstance(result.exception, SystemExit)  # reported, not a crash
     assert 'slow down' in result.stderr and 'req_429' in result.stderr
     events = read_trace(tmp_path / 'traces', printed_run_id(result.output))
-    assert [e.type for e in events] == ['model_request']  # what was asked is kept
+    assert [e.type for e in events] == [  # what was done before the failure is kept
+        'model_request',
+        'model_reply',
+        'tool_call',
+        'tool_output',
+        'model_request',
+    ]
+
+
+def test_the_prompt_names_every_mail_tool():
+    # A renamed or added tool must not drift out of the prompt silently.
+    assert [t.name for t in MAIL_TOOLS if t.name not in TRIAGE_SYSTEM_PROMPT] == []
 
 
 # --- errors before any model is involved: the installed command ---

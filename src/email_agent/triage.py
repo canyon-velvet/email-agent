@@ -44,7 +44,8 @@ def mailbox_changes(
     """Compare two snapshots, plus the drafts created between them, message by message.
 
     Returns only the messages that changed, in `before`'s order. Only messages in
-    `before` are compared, so mail that arrives during a run isn't counted as its doing.
+    `before` are compared: with a provider where mail can arrive mid-run (Gmail, later),
+    a new message is left out, along with any draft the run made for it.
     """
     message_changes = []
     for msg_id in before.keys():
