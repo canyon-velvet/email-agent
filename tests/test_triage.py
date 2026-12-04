@@ -291,8 +291,15 @@ def script() -> str:
 
 
 def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
-    """Run the installed command, with no API key in its environment: never a real call."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith('ANTHROPIC_')}
+    """Run the installed command, with no API key in its environment: never a real call.
+
+    Also without the variables that make typer color its output even into a pipe (CI sets
+    GITHUB_ACTIONS), so its usage errors read as plain text.
+    """
+    dropped = {'GITHUB_ACTIONS', 'FORCE_COLOR', 'PY_COLORS'}
+    env = {
+        k: v for k, v in os.environ.items() if not k.startswith('ANTHROPIC_') and k not in dropped
+    }
     return subprocess.run([script(), *args], capture_output=True, text=True, timeout=60, env=env)
 
 
