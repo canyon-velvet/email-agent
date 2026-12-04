@@ -138,6 +138,19 @@ def test_a_blank_or_system_label_name_is_refused_as_bad_arguments(mailbox, label
     assert mailbox.snapshot() == before
 
 
+@pytest.mark.parametrize('label_name', ['Finance\n19a8 Lunch -SPAM', 'Fin\x1b[2Kance', 'Fin\tance'])
+def test_a_label_name_with_a_control_character_is_refused(mailbox, label_name):
+    # A newline in a label could forge a line in the changes `email-agent triage` prints.
+    before = mailbox.snapshot()
+
+    outcome = act(mailbox, 'apply_label', label_name=label_name)
+
+    assert isinstance(outcome.output, ToolError)
+    assert outcome.output.error == 'invalid_arguments'
+    assert 'control characters' in outcome.output.message
+    assert mailbox.snapshot() == before
+
+
 def test_a_label_name_is_applied_without_surrounding_spaces(mailbox):
     outcome = act(mailbox, 'apply_label', label_name='  Finance ')
 

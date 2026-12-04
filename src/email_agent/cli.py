@@ -18,29 +18,33 @@ from email_agent.triage import run_triage
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 
-# Bidi embedding, override and isolate controls: they can make text display in a
-# different order from what it says (Trojan Source).
-_BIDI_CONTROLS = frozenset('‪‫‬‭‮⁦⁧⁨⁩')
+# Bidi embedding, override and isolate controls (U+202A to U+202E, U+2066 to U+2069):
+# they can make text display in a different order from what it says (Trojan Source).
+_BIDI_CONTROLS = frozenset(map(chr, [*range(0x202A, 0x202F), *range(0x2066, 0x206A)]))
 
 
 def _printable(text: str) -> str:
-    """Escape the characters in `text` that could control the terminal.
+    """Escape the characters in `text` that could control the terminal, or crash the output.
 
     Mail, and what the model writes from it, is untrusted: an ESC sequence could erase or
-    rewrite lines already on screen. Control characters other than newline and tab, and
-    bidi controls, become visible escapes such as `\\x1b`. Everything else is left alone.
+    rewrite lines already on screen. Control characters other than newline and tab, bidi
+    controls, and lone surrogates become `\\uXXXX` escapes, the form JSON uses, so a trace
+    payload stays valid JSON. Everything else is left alone.
     """
     return ''.join(
-        c.encode('unicode_escape').decode()
-        if (unicodedata.category(c) == 'Cc' and c not in '\n\t') or c in _BIDI_CONTROLS
+        f'\\u{ord(c):04x}'
+        if (c not in '\n\t' and unicodedata.category(c) in ('Cc', 'Cs')) or c in _BIDI_CONTROLS
         else c
         for c in text
     )
 
 
-def _echo(text: str = '') -> None:
-    """Print command output to stdout, escaped (see `_printable`)."""
-    typer.echo(_printable(text))
+def _echo(text: str = '', indent: str = '') -> None:
+    """Print command output to stdout, escaped (see `_printable`), each line indented.
+
+    Indenting after escaping means only a newline can start a line.
+    """
+    typer.echo(textwrap.indent(_printable(text), indent))
 
 
 def _print_version(value: bool) -> None:
@@ -169,7 +173,8 @@ def triage(
         raise typer.Exit(code=1) from None
 
     if run.result.text:
-        _echo(run.result.text)
+        # Indented, so the model's words can't pose as a change or the run ID below.
+        _echo(run.result.text, indent='    ')
         _echo()
     if not run.changes:
         _echo('No changes.')
@@ -178,7 +183,7 @@ def triage(
         labels = [f'+{name}' for name in change.added] + [f'-{name}' for name in change.removed]
         _echo(f'{change.message_id}  {subject}  {" ".join(labels)}')
         for draft in change.drafts:
-            _echo(textwrap.indent(f'draft: {draft.body}', '    '))
+            _echo(f'draft: {draft.body}', indent='    ')
     _echo(f'Run ID: {trace.run_id}')
 
     if run.result.status != 'end_turn':

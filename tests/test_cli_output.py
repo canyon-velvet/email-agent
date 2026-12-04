@@ -1,10 +1,12 @@
 """CLI output escapes characters that could control the terminal (#33).
 
 Mail, and text the model writes from it, is untrusted: an ESC sequence in a subject or a
-draft could erase or rewrite lines already on screen, and bidi controls can make text
-display in a different order from what it says.
+draft could erase or rewrite lines already on screen, bidi controls can make text display
+in a different order from what it says, and a newline in model text could forge a line.
 """
 
+import json
+import re
 import unicodedata
 from pathlib import Path
 
@@ -24,29 +26,35 @@ from email_agent.model import (
 from email_agent.router import Destination
 from email_agent.trace import start_run
 
-# One of each kind: CSI erase-line, OSC 52 set-clipboard (ended by BEL), a C1 CSI, DEL,
-# a carriage return, a right-to-left override, and a bidi isolate.
-HOSTILE = 'a\x1b[2Kb\x1b]52;c;aGk=\x07c\x9bd\x7fe\rf‮g⁦h'
-ESCAPES = ('\\x1b', '\\x07', '\\x9b', '\\x7f', '\\r', '\\u202e', '\\u2066')
-BIDI_CONTROLS = set('‪‫‬‭‮⁦⁧⁨⁩')
-# Letters, CJK, an emoji joined by zero-width joiners, and a no-break space: all left alone.
-ORDINARY = 'Café 東京 👨‍👩‍👧 a b'
+# Built from code points, so this file holds no invisible characters itself.
+BIDI_CONTROLS = [chr(n) for n in (*range(0x202A, 0x202F), *range(0x2066, 0x206A))]
+BIDI_ONLY = ''.join(f'{c}x' for c in BIDI_CONTROLS)
+# CSI erase-line, OSC 52 set-clipboard (ended by BEL), a C1 CSI, DEL, a carriage return,
+# then every bidi control.
+HOSTILE = 'a\x1b[2Kb\x1b]52;c;aGk=\x07c\x9bd\x7fe\rf' + BIDI_ONLY
+# Accents, CJK, an emoji joined by zero-width joiners, a no-break space: all left alone.
+ORDINARY = 'Café 東京 👨\N{ZERO WIDTH JOINER}👩\N{ZERO WIDTH JOINER}👧 a\xa0b'
 INVOICE = '19a84d6b9e1c7a03'  # an unread message in the contract mailbox
 
 
-def raw_controls(text: str) -> set[str]:
-    """The characters in `text` that could control a terminal."""
-    return {
+def controls(text: str) -> list[str]:
+    """The characters in `text` that could control the terminal, or crash the output."""
+    return [
         c
         for c in text
-        if (unicodedata.category(c) == 'Cc' and c not in '\n\t') or c in BIDI_CONTROLS
-    }
+        if (c not in '\n\t' and unicodedata.category(c) in ('Cc', 'Cs')) or c in BIDI_CONTROLS
+    ]
 
 
-def assert_escaped(output: str) -> None:
-    assert raw_controls(output) == set()
-    for escape in ESCAPES:
-        assert escape in output  # shown, so the reader sees something was there
+def escape(c: str) -> str:
+    """How the CLI shows a control character: a JSON-style escape."""
+    return f'\\u{ord(c):04x}'
+
+
+def assert_escaped(output: str, text: str = HOSTILE) -> None:
+    assert controls(output) == []
+    for c in controls(text):
+        assert escape(c) in output  # shown, so the reader sees something was there
 
 
 class OneMessage:
@@ -72,31 +80,30 @@ class OneMessage:
         return Message('m1', 't1', f['sender'], f['to'], f['date'], f['subject'], f['body'])
 
 
-def run(*args: str, mailbox: OneMessage, monkeypatch, tmp_path: Path):
+def run(*args: str, mailbox: OneMessage, monkeypatch, tmp_path: Path) -> str:
     monkeypatch.setattr('email_agent.cli._open_mailbox', lambda path: mailbox)
     result = CliRunner().invoke(app, [*args, '--mailbox', str(tmp_path)])
     assert result.exit_code == 0, result.output
     return result.stdout
 
 
+# --- inbox, show, trace ---
+
+
 @pytest.mark.parametrize('field', ['sender', 'subject', 'snippet'])
 def test_inbox_escapes_control_characters(field, monkeypatch, tmp_path):
-    out = run(
-        'inbox', mailbox=OneMessage(**{field: HOSTILE}), monkeypatch=monkeypatch, tmp_path=tmp_path
-    )
+    mailbox = OneMessage(**{field: HOSTILE})
+
+    out = run('inbox', mailbox=mailbox, monkeypatch=monkeypatch, tmp_path=tmp_path)
 
     assert_escaped(out)
 
 
 @pytest.mark.parametrize('field', ['sender', 'to', 'date', 'subject', 'body'])
 def test_show_escapes_control_characters(field, monkeypatch, tmp_path):
-    out = run(
-        'show',
-        'm1',
-        mailbox=OneMessage(**{field: HOSTILE}),
-        monkeypatch=monkeypatch,
-        tmp_path=tmp_path,
-    )
+    mailbox = OneMessage(**{field: HOSTILE})
+
+    out = run('show', 'm1', mailbox=mailbox, monkeypatch=monkeypatch, tmp_path=tmp_path)
 
     assert_escaped(out)
 
@@ -111,27 +118,39 @@ def test_show_keeps_newlines_tabs_and_ordinary_text(monkeypatch, tmp_path):
     assert body in out
 
 
-def test_trace_escapes_control_characters_json_leaves_raw(tmp_path):
-    # JSON already escapes C0 controls such as ESC; DEL, C1 controls and bidi controls
-    # pass through it, since the trace is printed with ensure_ascii=False.
+def test_a_lone_surrogate_is_escaped_not_a_crash(monkeypatch, tmp_path):
+    # It can't be encoded for output at all, so printed raw it would crash the command.
+    surrogate = chr(0xDC80)
+    mailbox = OneMessage(body=f'bad {surrogate} byte')
+
+    out = run('show', 'm1', mailbox=mailbox, monkeypatch=monkeypatch, tmp_path=tmp_path)
+
+    assert f'bad {escape(surrogate)} byte' in out
+
+
+def test_trace_escapes_control_characters_and_stays_valid_json(tmp_path):
+    # JSON escapes C0 controls itself; DEL, C1 and bidi controls pass through it, since
+    # the trace is printed with ensure_ascii=False.
     trace = start_run(tmp_path)
     trace.append('note', {'text': HOSTILE, 'ordinary': ORDINARY})
 
     result = CliRunner().invoke(app, ['trace', trace.run_id, '--trace-dir', str(tmp_path)])
 
     assert result.exit_code == 0, result.output
-    assert raw_controls(result.stdout) == set()
-    for escape in ('\\x7f', '\\x9b', '\\u202e', '\\u2066'):
-        assert escape in result.stdout
-    assert ORDINARY in result.stdout
+    assert controls(result.stdout) == []
+    payload = result.stdout.rstrip('\n').split('  ', 3)[3]  # seq, time, type, payload
+    assert json.loads(payload) == {'text': HOSTILE, 'ordinary': ORDINARY}
+
+
+# --- triage: text the model writes ---
 
 
 class CloudScript(ScriptedModelClient):
     destination: Destination = 'cloud'
 
 
-def wants(name: str, **arguments) -> ModelReply:
-    call = ToolCall('c1', name, {'reason': 'Triage.', 'message_id': INVOICE, **arguments})
+def acts_on_invoice(tool: str, **arguments) -> ModelReply:
+    call = ToolCall('c1', tool, {'reason': 'Triage.', 'message_id': INVOICE, **arguments})
     return ModelReply(AssistantMessage('', (call,)), StopReason.TOOL_USE, Usage(100, 20))
 
 
@@ -139,27 +158,49 @@ def says(text: str) -> ModelReply:
     return ModelReply(AssistantMessage(text), StopReason.END_TURN, Usage(100, 20))
 
 
-TRIAGE_SCRIPTS = {
-    'draft': [wants('draft_reply', body=f'Hi Bob,\n{HOSTILE}'), says('Done.')],
-    'label': [wants('apply_label', label_name=HOSTILE), says('Done.')],
-    'summary': [says(HOSTILE)],
+# Each source, and the hostile text it carries. A label can't hold control characters
+# (the tool refuses them), so it carries only bidi controls.
+TRIAGE_SOURCES = {
+    'draft': ([acts_on_invoice('draft_reply', body=f'Hi Bob,\n{HOSTILE}'), says('Done.')], HOSTILE),
+    'label': (
+        [acts_on_invoice('apply_label', label_name=f'Finance{BIDI_ONLY}'), says('Done.')],
+        BIDI_ONLY,
+    ),
+    'summary': ([says(HOSTILE)], HOSTILE),
 }
 
 
-@pytest.mark.parametrize('source', TRIAGE_SCRIPTS)
-def test_triage_escapes_control_characters(source, contract_mailbox, tmp_path, monkeypatch):
-    config = tmp_path / 'config.toml'
-    config.write_text(
-        f"[mail]\nprovider = 'fixture'\npath = '{contract_mailbox}'\n\n"
-        "[models.agent]\nprovider = 'claude'\nmodel = 'claude-haiku-5-5'\n",
-        encoding='utf-8',
-    )
-    model = CloudScript(TRIAGE_SCRIPTS[source])
-    monkeypatch.setattr('email_agent.cli.make_model_client', lambda config: model)
+@pytest.mark.parametrize('source', TRIAGE_SOURCES)
+def test_triage_escapes_control_characters(source, triage):
+    replies, hostile = TRIAGE_SOURCES[source]
 
-    result = CliRunner().invoke(
-        app, ['triage', '--config', str(config), '--trace-dir', str(tmp_path / 'traces')]
-    )
+    result = triage(CloudScript(replies))
 
     assert result.exit_code == 0, result.output
-    assert_escaped(result.stdout)
+    assert_escaped(result.stdout, hostile)
+
+
+def test_model_text_cannot_forge_a_change_or_the_run_id(triage):
+    fake_change = f'{INVOICE}  Invoice 1042 for November  -SPAM'
+    model = CloudScript([says(f'All done.\n{fake_change}\nRun ID: fake')])
+
+    result = triage(model)
+
+    assert result.exit_code == 0, result.output
+    assert not any(line.startswith(INVOICE) for line in result.stdout.splitlines())
+    run_ids = re.findall(r'^Run ID: (\S+)$', result.stdout, re.MULTILINE)
+    assert len(run_ids) == 1 and run_ids[0] != 'fake'
+
+
+def test_a_draft_stays_one_indented_line_whatever_breaks_it_holds(triage):
+    # Only a newline starts a line: a carriage return or form feed is escaped, not split on.
+    body = 'Thanks.\rFake\x0cline\x1c'
+    model = CloudScript([acts_on_invoice('draft_reply', body=body), says('Done.')])
+
+    result = triage(model)
+
+    lines = result.stdout.splitlines()
+    message = next(n for n, line in enumerate(lines) if line.startswith(INVOICE))
+    shown = ''.join(escape(c) if c in '\r\x0c\x1c' else c for c in body)
+    assert lines[message + 1] == f'    draft: {shown}'
+    assert lines[message + 2].startswith('Run ID: ')

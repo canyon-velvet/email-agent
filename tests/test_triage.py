@@ -12,7 +12,6 @@ import sys
 import sysconfig
 from pathlib import Path
 
-import pytest
 from typer.testing import CliRunner
 
 from email_agent.cli import app
@@ -96,31 +95,6 @@ TRIAGE_SCRIPT = (
     ),
     says(SUMMARY),
 )
-
-
-@pytest.fixture
-def config_file(contract_mailbox, tmp_path) -> Path:
-    path = tmp_path / 'config.toml'
-    path.write_text(
-        f"[mail]\nprovider = 'fixture'\npath = '{contract_mailbox}'\n\n"
-        "[models.agent]\nprovider = 'claude'\nmodel = 'claude-haiku-5-5'\n",
-        encoding='utf-8',
-    )
-    return path
-
-
-@pytest.fixture
-def triage(config_file, tmp_path, monkeypatch):
-    """Run `email-agent triage` in-process, with `model` standing in for Claude."""
-
-    def run(model, *args: str):
-        monkeypatch.setattr('email_agent.cli.make_model_client', lambda config: model)
-        trace_dir = str(tmp_path / 'traces')
-        return CliRunner().invoke(
-            app, ['triage', '--config', str(config_file), '--trace-dir', trace_dir, *args]
-        )
-
-    return run
 
 
 def printed_run_id(output: str) -> str:
