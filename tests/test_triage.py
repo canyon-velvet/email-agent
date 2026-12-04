@@ -209,6 +209,7 @@ def test_a_message_with_no_subject_says_so(triage):
 
     result = triage(model)
 
+    assert result.exit_code == 0, result.output
     assert '(no subject)' in line_with(SAM, result.stdout)
 
 
@@ -273,9 +274,11 @@ def test_a_model_failure_mid_run_says_what_happened_and_keeps_the_trace(triage, 
     ]
 
 
-def test_the_prompt_names_every_mail_tool():
-    # A renamed or added tool must not drift out of the prompt silently.
-    assert [t.name for t in MAIL_TOOLS if t.name not in TRIAGE_SYSTEM_PROMPT] == []
+def test_the_prompt_names_exactly_the_mail_tools():
+    # A renamed, added or removed tool must not drift out of step with the prompt. Whole
+    # snake_case words, since read_email is also part of fetch_unread_emails.
+    named = set(re.findall(r'\b[a-z]+(?:_[a-z]+)+\b', TRIAGE_SYSTEM_PROMPT))
+    assert named == {t.name for t in MAIL_TOOLS}
 
 
 # --- errors before any model is involved: the installed command ---
