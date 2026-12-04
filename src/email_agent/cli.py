@@ -1,18 +1,18 @@
 """Command-line entry point for email-agent."""
 
 import json
+import textwrap
 from importlib import metadata
 from pathlib import Path
 from typing import Annotated
-import textwrap
 
 import typer
 
+from email_agent.config import ConfigError, load_config, make_model_client, open_mailbox
 from email_agent.mail import FixtureProvider, MailProvider, MessageNotFoundError
-from email_agent.trace import RunNotFoundError, read_trace, start_run
-from email_agent.config import open_mailbox, make_model_client, load_config, ConfigError
 from email_agent.model import ModelError
 from email_agent.router import ModelRouter, RoutingError
+from email_agent.trace import RunNotFoundError, read_trace, start_run
 from email_agent.triage import run_triage
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
@@ -159,7 +159,3 @@ def triage(
     if run.result.status != 'end_turn':
         typer.echo(f'The run stopped early: {run.result.status}', err=True)
         raise typer.Exit(code=1)
-
-
-    
-

@@ -39,6 +39,16 @@ uv run --env-file .env email-agent ...
 
 The tests never need a key: they run the real SDK against a fake transport, offline.
 
+## Triage
+
+Triage the unread mail with the configured model:
+
+```sh
+uv run --env-file .env email-agent triage --config examples/config.toml
+```
+
+It prints the model's summary (one line per message: what it did, and why), then what actually changed (labels added and removed, drafts created), then the run ID. `uv run email-agent trace <run-id>` shows every step of that run: each request, reply, and tool call with its reason. Drafts are never sent, and the fixture mailbox keeps changes in memory only, so every run starts from the same mail.
+
 ## Develop
 
 ```sh
