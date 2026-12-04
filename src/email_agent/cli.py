@@ -2,6 +2,7 @@
 
 import json
 import textwrap
+import unicodedata
 from importlib import metadata
 from pathlib import Path
 from typing import Annotated
@@ -16,6 +17,30 @@ from email_agent.trace import RunNotFoundError, read_trace, start_run
 from email_agent.triage import run_triage
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
+
+# Bidi embedding, override and isolate controls: they can make text display in a
+# different order from what it says (Trojan Source).
+_BIDI_CONTROLS = frozenset('‪‫‬‭‮⁦⁧⁨⁩')
+
+
+def _printable(text: str) -> str:
+    """Escape the characters in `text` that could control the terminal.
+
+    Mail, and what the model writes from it, is untrusted: an ESC sequence could erase or
+    rewrite lines already on screen. Control characters other than newline and tab, and
+    bidi controls, become visible escapes such as `\\x1b`. Everything else is left alone.
+    """
+    return ''.join(
+        c.encode('unicode_escape').decode()
+        if (unicodedata.category(c) == 'Cc' and c not in '\n\t') or c in _BIDI_CONTROLS
+        else c
+        for c in text
+    )
+
+
+def _echo(text: str = '') -> None:
+    """Print command output to stdout, escaped (see `_printable`)."""
+    typer.echo(_printable(text))
 
 
 def _print_version(value: bool) -> None:
@@ -59,9 +84,9 @@ def inbox(
     provider = _open_mailbox(mailbox)
     summaries = provider.list_unread()
     if not summaries:
-        typer.echo('No unread messages.')
+        _echo('No unread messages.')
     for summary in summaries:
-        typer.echo(f'{summary.id}  {summary.sender}  {summary.subject}  {summary.snippet}')
+        _echo(f'{summary.id}  {summary.sender}  {summary.subject}  {summary.snippet}')
 
 
 @app.command()
@@ -82,7 +107,7 @@ def show(
         typer.echo(f'Message {message_id} not found.', err=True)
         raise typer.Exit(code=1) from None
     else:
-        typer.echo(
+        _echo(
             f'From: {message.sender}\n'
             f'To: {message.to}\n'
             f'Date: {message.date}\n'
@@ -109,7 +134,7 @@ def trace(
     else:
         for event in events:
             payload = json.dumps(event.payload, ensure_ascii=False)
-            typer.echo(f'{event.seq}  {event.timestamp}  {event.type}  {payload}')
+            _echo(f'{event.seq}  {event.timestamp}  {event.type}  {payload}')
 
 
 @app.command()
@@ -144,17 +169,17 @@ def triage(
         raise typer.Exit(code=1) from None
 
     if run.result.text:
-        typer.echo(run.result.text)
-        typer.echo()
+        _echo(run.result.text)
+        _echo()
     if not run.changes:
-        typer.echo('No changes.')
+        _echo('No changes.')
     for change in run.changes:
         subject = mailbox.get_message(change.message_id).subject or '(no subject)'
         labels = [f'+{name}' for name in change.added] + [f'-{name}' for name in change.removed]
-        typer.echo(f'{change.message_id}  {subject}  {" ".join(labels)}')
+        _echo(f'{change.message_id}  {subject}  {" ".join(labels)}')
         for draft in change.drafts:
-            typer.echo(textwrap.indent(f'draft: {draft.body}', '    '))
-    typer.echo(f'Run ID: {trace.run_id}')
+            _echo(textwrap.indent(f'draft: {draft.body}', '    '))
+    _echo(f'Run ID: {trace.run_id}')
 
     if run.result.status != 'end_turn':
         typer.echo(f'The run stopped early: {run.result.status}', err=True)
