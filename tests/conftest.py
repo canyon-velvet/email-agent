@@ -3,6 +3,9 @@
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
+
+from email_agent.cli import app
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 
@@ -20,3 +23,29 @@ def contract_mailbox() -> Path:
     IDs such as INBOX already equal their names).
     """
     return FIXTURES / 'mailboxes' / 'contract'
+
+
+@pytest.fixture
+def config_file(contract_mailbox, tmp_path) -> Path:
+    """A run config for the contract mailbox and Claude Haiku 5.5."""
+    path = tmp_path / 'config.toml'
+    path.write_text(
+        f"[mail]\nprovider = 'fixture'\npath = '{contract_mailbox}'\n\n"
+        "[models.agent]\nprovider = 'claude'\nmodel = 'claude-haiku-5-5'\n",
+        encoding='utf-8',
+    )
+    return path
+
+
+@pytest.fixture
+def triage(config_file, tmp_path, monkeypatch):
+    """Run `email-agent triage` in-process, with `model` standing in for Claude."""
+
+    def run(model, *args: str):
+        monkeypatch.setattr('email_agent.cli.make_model_client', lambda config: model)
+        trace_dir = str(tmp_path / 'traces')
+        return CliRunner().invoke(
+            app, ['triage', '--config', str(config_file), '--trace-dir', trace_dir, *args]
+        )
+
+    return run
