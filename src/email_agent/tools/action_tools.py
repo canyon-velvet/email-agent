@@ -5,6 +5,8 @@ every mailbox change next to the tool call that caused it. There is no tool that
 sends or forwards mail: draft_reply only saves a draft for the user to review.
 """
 
+import unicodedata
+
 from pydantic import BaseModel, Field, field_validator
 
 from email_agent.mail.mail_provider import SYSTEM_LABELS
@@ -52,7 +54,11 @@ class ApplyLabelInput(MessageInput):
     @classmethod
     def check_label_name(cls, value: str) -> str:
         """Refuse a blank or system label name, here as bad arguments the model can fix,
-        and drop surrounding spaces so ' Finance ' and 'Finance' are the same label."""
+        and drop surrounding spaces so ' Finance ' and 'Finance' are the same label.
+
+        A control character is refused too: a newline in a label could forge a line in the
+        changes `email-agent triage` prints.
+        """
         name = value.strip()
         if not name or name.upper() in SYSTEM_LABELS:
             raise ValueError(
@@ -60,6 +66,8 @@ class ApplyLabelInput(MessageInput):
                 'to star, mark as read, archive, report spam or trash a message, use '
                 'that tool instead'
             )
+        if any(unicodedata.category(c) == 'Cc' for c in name):
+            raise ValueError('must not contain control characters such as a newline')
         return name
 
 

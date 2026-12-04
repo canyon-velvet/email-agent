@@ -2,6 +2,7 @@
 
 import json
 import textwrap
+import unicodedata
 from importlib import metadata
 from pathlib import Path
 from typing import Annotated
@@ -16,6 +17,37 @@ from email_agent.trace import RunNotFoundError, read_trace, start_run
 from email_agent.triage import run_triage
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
+
+# Bidi embedding, override and isolate controls (U+202A to U+202E, U+2066 to U+2069):
+# they can make text display in a different order from what it says (Trojan Source).
+_BIDI_CONTROLS = frozenset(map(chr, [*range(0x202A, 0x202F), *range(0x2066, 0x206A)]))
+# Controls, line and paragraph separators (which would start a line), lone surrogates.
+_ESCAPED_CATEGORIES = ('Cc', 'Zl', 'Zp', 'Cs')
+
+
+def _printable(text: str) -> str:
+    """Escape the characters in `text` that could control the terminal, or crash the output.
+
+    Mail, and what the model writes from it, is untrusted: an ESC sequence could erase or
+    rewrite lines already on screen. Control characters other than newline and tab, line
+    and paragraph separators, bidi controls, and lone surrogates become `\\uXXXX` escapes,
+    the form JSON uses, so a trace payload stays valid JSON. Everything else is left alone.
+    """
+    return ''.join(
+        f'\\u{ord(c):04x}'
+        if (c not in '\n\t' and unicodedata.category(c) in _ESCAPED_CATEGORIES)
+        or c in _BIDI_CONTROLS
+        else c
+        for c in text
+    )
+
+
+def _echo(text: str = '', indent: str = '') -> None:
+    """Print command output to stdout, escaped (see `_printable`), each line indented.
+
+    Indenting after escaping means only a newline can start a line.
+    """
+    typer.echo(textwrap.indent(_printable(text), indent))
 
 
 def _print_version(value: bool) -> None:
@@ -59,9 +91,9 @@ def inbox(
     provider = _open_mailbox(mailbox)
     summaries = provider.list_unread()
     if not summaries:
-        typer.echo('No unread messages.')
+        _echo('No unread messages.')
     for summary in summaries:
-        typer.echo(f'{summary.id}  {summary.sender}  {summary.subject}  {summary.snippet}')
+        _echo(f'{summary.id}  {summary.sender}  {summary.subject}  {summary.snippet}')
 
 
 @app.command()
@@ -82,7 +114,7 @@ def show(
         typer.echo(f'Message {message_id} not found.', err=True)
         raise typer.Exit(code=1) from None
     else:
-        typer.echo(
+        _echo(
             f'From: {message.sender}\n'
             f'To: {message.to}\n'
             f'Date: {message.date}\n'
@@ -109,7 +141,7 @@ def trace(
     else:
         for event in events:
             payload = json.dumps(event.payload, ensure_ascii=False)
-            typer.echo(f'{event.seq}  {event.timestamp}  {event.type}  {payload}')
+            _echo(f'{event.seq}  {event.timestamp}  {event.type}  {payload}')
 
 
 @app.command()
@@ -144,17 +176,18 @@ def triage(
         raise typer.Exit(code=1) from None
 
     if run.result.text:
-        typer.echo(run.result.text)
-        typer.echo()
+        # Indented, so the model's words can't pose as a change or the run ID below.
+        _echo(run.result.text, indent='    ')
+        _echo()
     if not run.changes:
-        typer.echo('No changes.')
+        _echo('No changes.')
     for change in run.changes:
         subject = mailbox.get_message(change.message_id).subject or '(no subject)'
         labels = [f'+{name}' for name in change.added] + [f'-{name}' for name in change.removed]
-        typer.echo(f'{change.message_id}  {subject}  {" ".join(labels)}')
+        _echo(f'{change.message_id}  {subject}  {" ".join(labels)}')
         for draft in change.drafts:
-            typer.echo(textwrap.indent(f'draft: {draft.body}', '    '))
-    typer.echo(f'Run ID: {trace.run_id}')
+            _echo(f'draft: {draft.body}', indent='    ')
+    _echo(f'Run ID: {trace.run_id}')
 
     if run.result.status != 'end_turn':
         typer.echo(f'The run stopped early: {run.result.status}', err=True)
