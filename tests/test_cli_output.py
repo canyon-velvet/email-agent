@@ -42,7 +42,8 @@ def controls(text: str) -> list[str]:
     return [
         c
         for c in text
-        if (c not in '\n\t' and unicodedata.category(c) in ('Cc', 'Cs')) or c in BIDI_CONTROLS
+        if (c not in '\n\t' and unicodedata.category(c) in ('Cc', 'Zl', 'Zp', 'Cs'))
+        or c in BIDI_CONTROLS
     ]
 
 
@@ -193,14 +194,17 @@ def test_model_text_cannot_forge_a_change_or_the_run_id(triage):
 
 
 def test_a_draft_stays_one_indented_line_whatever_breaks_it_holds(triage):
-    # Only a newline starts a line: a carriage return or form feed is escaped, not split on.
-    body = 'Thanks.\rFake\x0cline\x1c'
+    # Only a newline starts a line: a carriage return, form feed or Unicode line separator
+    # is escaped, not split on.
+    breaks = '\r\x0c\x1c' + chr(0x2028) + chr(0x2029)
+    body = 'Thanks.' + 'x'.join(breaks) + 'end'
     model = CloudScript([acts_on_invoice('draft_reply', body=body), says('Done.')])
 
     result = triage(model)
 
+    assert result.exit_code == 0, result.output
     lines = result.stdout.splitlines()
     message = next(n for n, line in enumerate(lines) if line.startswith(INVOICE))
-    shown = ''.join(escape(c) if c in '\r\x0c\x1c' else c for c in body)
+    shown = ''.join(escape(c) if c in breaks else c for c in body)
     assert lines[message + 1] == f'    draft: {shown}'
     assert lines[message + 2].startswith('Run ID: ')

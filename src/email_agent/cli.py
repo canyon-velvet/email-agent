@@ -21,19 +21,22 @@ app = typer.Typer(no_args_is_help=True, add_completion=False)
 # Bidi embedding, override and isolate controls (U+202A to U+202E, U+2066 to U+2069):
 # they can make text display in a different order from what it says (Trojan Source).
 _BIDI_CONTROLS = frozenset(map(chr, [*range(0x202A, 0x202F), *range(0x2066, 0x206A)]))
+# Controls, line and paragraph separators (which would start a line), lone surrogates.
+_ESCAPED_CATEGORIES = ('Cc', 'Zl', 'Zp', 'Cs')
 
 
 def _printable(text: str) -> str:
     """Escape the characters in `text` that could control the terminal, or crash the output.
 
     Mail, and what the model writes from it, is untrusted: an ESC sequence could erase or
-    rewrite lines already on screen. Control characters other than newline and tab, bidi
-    controls, and lone surrogates become `\\uXXXX` escapes, the form JSON uses, so a trace
-    payload stays valid JSON. Everything else is left alone.
+    rewrite lines already on screen. Control characters other than newline and tab, line
+    and paragraph separators, bidi controls, and lone surrogates become `\\uXXXX` escapes,
+    the form JSON uses, so a trace payload stays valid JSON. Everything else is left alone.
     """
     return ''.join(
         f'\\u{ord(c):04x}'
-        if (c not in '\n\t' and unicodedata.category(c) in ('Cc', 'Cs')) or c in _BIDI_CONTROLS
+        if (c not in '\n\t' and unicodedata.category(c) in _ESCAPED_CATEGORIES)
+        or c in _BIDI_CONTROLS
         else c
         for c in text
     )
