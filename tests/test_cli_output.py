@@ -135,7 +135,7 @@ def test_trace_escapes_control_characters_and_stays_valid_json(tmp_path):
     trace = start_run(tmp_path)
     trace.append('note', {'text': HOSTILE, 'ordinary': ORDINARY})
 
-    result = CliRunner().invoke(app, ['trace', trace.run_id, '--trace-dir', str(tmp_path)])
+    result = CliRunner().invoke(app, ['trace', 'show', trace.run_id, '--trace-dir', str(tmp_path)])
 
     assert result.exit_code == 0, result.output
     assert controls(result.stdout) == []
