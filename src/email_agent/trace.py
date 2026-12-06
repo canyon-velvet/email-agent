@@ -10,7 +10,7 @@ import json
 import re
 import uuid
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +18,7 @@ from typing import Any
 # read_trace refuses anything else, so an ID such as '../x' can't reach a file
 # outside the trace directory.
 _RUN_ID = re.compile(r'[A-Za-z0-9_-]+')
+_STARTED_RUN_ID = re.compile(r'([0-9]{8}T[0-9]{6}Z)-[0-9a-f]{8}')
 
 
 class RunNotFoundError(LookupError):
@@ -128,3 +129,35 @@ def read_trace(trace_dir: Path, run_id: str) -> list[TraceEvent]:
         events.append(trace_event)
 
     return events
+
+def run_started_at(run_id: str) -> datetime | None:
+    match = _STARTED_RUN_ID.fullmatch(run_id)
+    if match is None:
+        return None
+    stamp = match[1]
+    try:
+        started = datetime.strptime(stamp, '%Y%m%dT%H%M%SZ')
+    except ValueError:
+        return None
+    return started.replace(tzinfo=UTC)
+
+def prune_runs(trace_dir, older_than: timedelta, *, now: datetime, dry_run = False) -> list[str]:
+    if not trace_dir.is_dir():
+        return []
+    runs = []
+    for path in trace_dir.iterdir():
+        started = run_started_at(path.stem)
+        if path.suffix != '.jsonl' or not path.is_file() or started is None:
+            continue
+        if now - started > older_than:
+            if not dry_run:
+                path.unlink()
+            runs.append((path.stem, started))
+
+    runs = sorted(runs, key=lambda x: x[1])
+    return [run_id for run_id, _ in runs]
+            
+
+
+    
+    
