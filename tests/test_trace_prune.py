@@ -219,7 +219,10 @@ def test_a_missing_trace_directory_deletes_nothing_and_succeeds(tmp_path, monkey
     assert 'Deleted 0 run' in result.stdout
 
 
-@pytest.mark.parametrize('age', ['30', '1.5d', '-1d', '0d', '30 days', 'd', ''])
+@pytest.mark.parametrize(
+    'age',
+    ['30', '1.5d', '-1d', '0d', '30 days', 'd', '', '9999999999d'],  # last: too big
+)
 def test_an_invalid_age_is_a_short_error_and_deletes_nothing(age, tmp_path, monkeypatch):
     old = make_run(tmp_path, NOW - timedelta(days=400))
 
