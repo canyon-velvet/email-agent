@@ -1,11 +1,13 @@
 """Trace retention: `email-agent trace prune` deletes whole runs past a given age (#24).
 
-A run's age comes from the start time in its ID. Tests fix "now": nothing here sleeps or
-reads the real clock.
+A run's age comes from the start time in its ID. Tests fix "now": nothing here sleeps, and
+no result depends on what the real clock says.
 """
 
 import os
 import re
+import subprocess
+import sys
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -44,6 +46,24 @@ def test_a_run_id_gives_its_start_time_in_utc():
     assert run_started_at('20261101T093005Z-0123abcd') == datetime(
         2026, 11, 1, 9, 30, 5, tzinfo=UTC
     )
+
+
+def test_the_start_time_is_utc_whatever_the_local_timezone():
+    # CI runs in UTC, where reading the time as local time would go unnoticed. A fresh
+    # process is the portable way to change the local timezone.
+    code = (
+        'from email_agent.trace import run_started_at\n'
+        "print(run_started_at('20261101T093005Z-0123abcd').isoformat())"
+    )
+    result = subprocess.run(
+        [sys.executable, '-c', code],
+        env={**os.environ, 'TZ': 'America/Los_Angeles'},
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == '2026-11-01T09:30:05+00:00\n'
 
 
 def test_start_run_ids_round_trip(tmp_path):
@@ -171,8 +191,21 @@ def test_the_command_deletes_old_runs_and_says_how_many(tmp_path, monkeypatch):
     result = prune('--older-than', '30d', trace_dir=tmp_path, monkeypatch=monkeypatch)
 
     assert result.exit_code == 0, result.output
-    assert 'Deleted 2 run' in result.stdout
+    assert result.stdout == 'Deleted 2 runs.\n'  # the count only
     assert runs_in(tmp_path) == {recent}
+
+
+def test_the_command_reads_the_real_clock_by_default(tmp_path):
+    # Every other command test fixes the time. Whatever today is, a run from 2000 is
+    # more than a day old, so this checks only that the real clock works with run times.
+    make_run(tmp_path, datetime(2000, 1, 1, tzinfo=UTC))
+
+    result = CliRunner().invoke(
+        app, ['trace', 'prune', '--older-than', '1d', '--trace-dir', str(tmp_path)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert runs_in(tmp_path) == set()
 
 
 def test_ages_can_be_given_in_hours(tmp_path, monkeypatch):
@@ -182,6 +215,7 @@ def test_ages_can_be_given_in_hours(tmp_path, monkeypatch):
     result = prune('--older-than', '12h', trace_dir=tmp_path, monkeypatch=monkeypatch)
 
     assert result.exit_code == 0, result.output
+    assert result.stdout == 'Deleted 1 run.\n'
     assert runs_in(tmp_path) == {recent}
 
 
@@ -193,11 +227,7 @@ def test_the_dry_run_lists_what_it_would_delete_and_deletes_nothing(tmp_path, mo
     result = prune('--older-than', '30d', '--dry-run', trace_dir=tmp_path, monkeypatch=monkeypatch)
 
     assert result.exit_code == 0, result.output
-    out = result.stdout
-    assert out.index(older) < out.index(old)  # oldest first
-    assert recent not in out
-    assert 'Would delete 2 run' in out
-    assert 'Deleted' not in out
+    assert result.stdout == f'{older}\n{old}\nWould delete 2 runs.\n'  # oldest first
     assert runs_in(tmp_path) == {old, older, recent}
 
 
@@ -216,12 +246,13 @@ def test_a_missing_trace_directory_deletes_nothing_and_succeeds(tmp_path, monkey
     result = prune('--older-than', '30d', trace_dir=tmp_path / 'traces', monkeypatch=monkeypatch)
 
     assert result.exit_code == 0, result.output
-    assert 'Deleted 0 run' in result.stdout
+    assert result.stdout == 'Deleted 0 runs.\n'
+    assert not (tmp_path / 'traces').exists()
 
 
 @pytest.mark.parametrize(
     'age',
-    ['30', '1.5d', '-1d', '0d', '30 days', 'd', '', '9999999999d'],  # last: too big
+    ['30', '1.5d', '-1d', '0d', '30 days', 'd', '', '9999999999d', '9' * 5000 + 'd'],  # too big
 )
 def test_an_invalid_age_is_a_short_error_and_deletes_nothing(age, tmp_path, monkeypatch):
     old = make_run(tmp_path, NOW - timedelta(days=400))

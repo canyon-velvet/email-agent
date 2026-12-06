@@ -136,15 +136,15 @@ def _now() -> datetime:
 
 
 def _parse_age(text: str) -> timedelta:
-    """Read an age such as '30d' or '12h': a whole number of at least 1, then d or h."""
-    match = re.fullmatch(r'([0-9]+)([dh])', text)
+    """Read an age such as '30d' or '12h': a whole number from 1 to 9 digits, then d or h.
+
+    Nine digits keep every age within what a timedelta can hold.
+    """
+    match = re.fullmatch(r'([0-9]{1,9})([dh])', text)
     if match is None or int(match[1]) < 1:
         raise typer.BadParameter('use a whole number of days or hours, such as 30d or 12h.')
     number, unit = int(match[1]), match[2]
-    try:
-        return timedelta(days=number) if unit == 'd' else timedelta(hours=number)
-    except OverflowError:
-        raise typer.BadParameter(f'{text} is too long ago.') from None
+    return timedelta(days=number) if unit == 'd' else timedelta(hours=number)
 
 
 @trace_app.command('show')
