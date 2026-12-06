@@ -50,14 +50,15 @@ def test_a_run_id_gives_its_start_time_in_utc():
 
 def test_the_start_time_is_utc_whatever_the_local_timezone():
     # CI runs in UTC, where reading the time as local time would go unnoticed. A fresh
-    # process is the portable way to change the local timezone.
+    # process is the portable way to change the local timezone. '<-08>8' is UTC-8 written
+    # out in full, so it needs no timezone data: a missing zone name would fall back to UTC.
     code = (
         'from email_agent.trace import run_started_at\n'
         "print(run_started_at('20261101T093005Z-0123abcd').isoformat())"
     )
     result = subprocess.run(
         [sys.executable, '-c', code],
-        env={**os.environ, 'TZ': 'America/Los_Angeles'},
+        env={**os.environ, 'TZ': '<-08>8'},
         capture_output=True,
         text=True,
     )
@@ -205,6 +206,7 @@ def test_the_command_reads_the_real_clock_by_default(tmp_path):
     )
 
     assert result.exit_code == 0, result.output
+    assert result.stdout == 'Deleted 1 run.\n'
     assert runs_in(tmp_path) == set()
 
 

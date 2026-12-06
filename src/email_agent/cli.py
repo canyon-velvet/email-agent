@@ -136,7 +136,7 @@ def _now() -> datetime:
 
 
 def _parse_age(text: str) -> timedelta:
-    """Read an age such as '30d' or '12h': a whole number from 1 to 9 digits, then d or h.
+    """Read an age such as '30d' or '12h': a whole number from 1 to 999999999, then d or h.
 
     Nine digits keep every age within what a timedelta can hold.
     """
