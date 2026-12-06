@@ -47,7 +47,18 @@ Triage the unread mail with the configured model:
 uv run --env-file .env email-agent triage --config examples/config.toml
 ```
 
-It prints the model's summary (one line per message: what it did, and why), then what actually changed (labels added and removed, drafts created), then the run ID. `uv run email-agent trace <run-id>` shows every step of that run: each request, reply, and tool call with its reason. Drafts are never sent, and the fixture mailbox keeps changes in memory only, so every run starts from the same mail.
+It prints the model's summary (one line per message: what it did, and why), then what actually changed (labels added and removed, drafts created), then the run ID. `uv run email-agent trace show <run-id>` shows every step of that run: each request, reply, and tool call with its reason. Drafts are never sent, and the fixture mailbox keeps changes in memory only, so every run starts from the same mail.
+
+## Trace retention
+
+Each run's trace is kept in `traces/` (git-ignored). Once the agent reads real mail, traces hold its content in plain text, so delete them when you no longer need them:
+
+```sh
+uv run email-agent trace prune --older-than 30d --dry-run   # list the runs it would delete
+uv run email-agent trace prune --older-than 30d             # delete them
+```
+
+Ages are whole days or hours (`30d`, `12h`). A run's age comes from the start time in its ID. Only run traces are deleted, never other files in the folder, and nothing is deleted unless you run this command.
 
 ## Develop
 
