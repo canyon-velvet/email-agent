@@ -99,7 +99,7 @@ def test_trace_prints_a_runs_events_in_order(tmp_path):
     trace.append('tool_call', {'name': 'read_email', 'args': {'id': 'abc'}})
     trace.append('tool_result', {'text': 'café'})
 
-    result = run_cli('trace', trace.run_id, '--trace-dir', str(tmp_path))
+    result = run_cli('trace', 'show', trace.run_id, '--trace-dir', str(tmp_path))
 
     assert result.returncode == 0, result.stderr
     # One line per event: seq, timestamp, type, then the payload as JSON.
@@ -116,7 +116,7 @@ def test_trace_reads_the_traces_directory_by_default(tmp_path):
     trace = start_run(tmp_path / 'traces')
     trace.append('step', {'n': 1})
 
-    result = run_cli('trace', trace.run_id, cwd=tmp_path)
+    result = run_cli('trace', 'show', trace.run_id, cwd=tmp_path)
 
     assert result.returncode == 0, result.stderr
     assert len(result.stdout.splitlines()) == 1
@@ -131,7 +131,7 @@ def test_the_default_trace_directory_is_ignored_by_git():
 
 
 def test_trace_rejects_an_unknown_run_with_a_short_error(tmp_path):
-    result = run_cli('trace', 'no-such-run', '--trace-dir', str(tmp_path))
+    result = run_cli('trace', 'show', 'no-such-run', '--trace-dir', str(tmp_path))
 
     assert result.returncode != 0
     output = result.stdout + result.stderr

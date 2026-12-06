@@ -1,8 +1,10 @@
 """Command-line entry point for email-agent."""
 
 import json
+import re
 import textwrap
 import unicodedata
+from datetime import UTC, datetime, timedelta
 from importlib import metadata
 from pathlib import Path
 from typing import Annotated
@@ -13,7 +15,7 @@ from email_agent.config import ConfigError, load_config, make_model_client, open
 from email_agent.mail import FixtureProvider, MailProvider, MessageNotFoundError
 from email_agent.model import ModelError
 from email_agent.router import ModelRouter, RoutingError
-from email_agent.trace import RunNotFoundError, read_trace, start_run
+from email_agent.trace import RunNotFoundError, prune_runs, read_trace, start_run
 from email_agent.triage import run_triage
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
@@ -124,8 +126,29 @@ def show(
         )
 
 
-@app.command()
-def trace(
+trace_app = typer.Typer(no_args_is_help=True, help='Show or prune run traces.')
+app.add_typer(trace_app, name='trace')
+
+
+def _now() -> datetime:
+    """The current time in UTC. Tests replace it, so they never depend on the real clock."""
+    return datetime.now(UTC)
+
+
+def _parse_age(text: str) -> timedelta:
+    """Read an age such as '30d' or '12h': a whole number from 1 to 999999999, then d or h.
+
+    Nine digits keep every age within what a timedelta can hold.
+    """
+    match = re.fullmatch(r'([0-9]{1,9})([dh])', text)
+    if match is None or int(match[1]) < 1:
+        raise typer.BadParameter('use a whole number of days or hours, such as 30d or 12h.')
+    number, unit = int(match[1]), match[2]
+    return timedelta(days=number) if unit == 'd' else timedelta(hours=number)
+
+
+@trace_app.command('show')
+def trace_show(
     run_id: Annotated[str, typer.Argument(help='ID of the run to show.')],
     trace_dir: Annotated[
         Path,
@@ -142,6 +165,37 @@ def trace(
         for event in events:
             payload = json.dumps(event.payload, ensure_ascii=False)
             _echo(f'{event.seq}  {event.timestamp}  {event.type}  {payload}')
+
+
+@trace_app.command('prune')
+def trace_prune(
+    older_than: Annotated[
+        timedelta,
+        typer.Option(
+            '--older-than',
+            parser=_parse_age,
+            metavar='AGE',
+            help='Delete runs that started longer ago than this, such as 30d or 12h.',
+        ),
+    ],
+    dry_run: Annotated[
+        bool,
+        typer.Option('--dry-run', help='List the runs that would be deleted; delete nothing.'),
+    ] = False,
+    trace_dir: Annotated[
+        Path,
+        typer.Option('--trace-dir', help='Prune runs in this directory.'),
+    ] = Path('traces'),
+) -> None:
+    """Delete whole runs that started longer ago than --older-than."""
+    runs = prune_runs(trace_dir, older_than, now=_now(), dry_run=dry_run)
+    noun = 'run' if len(runs) == 1 else 'runs'
+    if dry_run:
+        for run_id in runs:
+            _echo(run_id)
+        _echo(f'Would delete {len(runs)} {noun}.')
+    else:
+        _echo(f'Deleted {len(runs)} {noun}.')
 
 
 @app.command()

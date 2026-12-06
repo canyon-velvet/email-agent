@@ -141,7 +141,9 @@ def test_the_printed_run_id_opens_the_runs_trace(triage, tmp_path):
     result = triage(CloudScript(TRIAGE_SCRIPT))
     run_id = printed_run_id(result.stdout)
 
-    shown = CliRunner().invoke(app, ['trace', run_id, '--trace-dir', str(tmp_path / 'traces')])
+    shown = CliRunner().invoke(
+        app, ['trace', 'show', run_id, '--trace-dir', str(tmp_path / 'traces')]
+    )
 
     assert shown.exit_code == 0, shown.output
     assert 'run_finished' in shown.stdout

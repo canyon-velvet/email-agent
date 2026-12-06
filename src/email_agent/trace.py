@@ -3,14 +3,15 @@
 Each run gets its own JSON Lines file, `<run_id>.jsonl`, with one event per line.
 Events are only ever appended, never edited or deleted, so the trace is the full
 record of a run. Views of it, such as the context sent to a model, are derived from
-it and may leave things out; the trace itself never does.
+it and may leave things out; the trace itself never does. Retention works on whole
+runs: `prune_runs` deletes runs past a given age, never part of one.
 """
 
 import json
 import re
 import uuid
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,9 @@ from typing import Any
 # read_trace refuses anything else, so an ID such as '../x' can't reach a file
 # outside the trace directory.
 _RUN_ID = re.compile(r'[A-Za-z0-9_-]+')
+# A run ID exactly as start_run makes it: its UTC start time (group 1), a dash, then
+# 8 lowercase hex characters. Stricter than _RUN_ID, since pruning deletes what matches.
+_STARTED_RUN_ID = re.compile(r'([0-9]{8}T[0-9]{6}Z)-[0-9a-f]{8}')
 
 
 class RunNotFoundError(LookupError):
@@ -128,3 +132,47 @@ def read_trace(trace_dir: Path, run_id: str) -> list[TraceEvent]:
         events.append(trace_event)
 
     return events
+
+
+def run_started_at(run_id: str) -> datetime | None:
+    """Return when a run started, read from its ID, as a UTC time.
+
+    Returns None for anything that isn't a run ID exactly as `start_run` makes it,
+    including one with an impossible date, such as month 13.
+    """
+    match = _STARTED_RUN_ID.fullmatch(run_id)
+    if match is None:
+        return None
+    stamp = match[1]
+    try:
+        started = datetime.strptime(stamp, '%Y%m%dT%H%M%SZ')
+    except ValueError:
+        return None
+    return started.replace(tzinfo=UTC)
+
+
+def prune_runs(
+    trace_dir: Path, older_than: timedelta, *, now: datetime, dry_run: bool = False
+) -> list[str]:
+    """Delete the runs in `trace_dir` that started more than `older_than` before `now`.
+
+    Returns their IDs, oldest first; with `dry_run`, deletes nothing and returns the
+    runs it would delete. Only files directly in `trace_dir` named `<run ID>.jsonl`
+    are runs, so nothing else there is ever deleted. A run's age comes from its ID,
+    not the file's times, and `now` is passed in so callers control the clock. A
+    missing `trace_dir` has nothing to prune.
+    """
+    if not trace_dir.is_dir():
+        return []
+    runs = []
+    for path in trace_dir.iterdir():
+        started = run_started_at(path.stem)
+        if path.suffix != '.jsonl' or not path.is_file() or started is None:
+            continue
+        if now - started > older_than:
+            if not dry_run:
+                path.unlink()
+            runs.append((path.stem, started))
+
+    runs = sorted(runs, key=lambda x: x[1])
+    return [run_id for run_id, _ in runs]
