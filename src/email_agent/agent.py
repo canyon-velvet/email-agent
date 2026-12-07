@@ -7,9 +7,9 @@ tool calls, and the loop does the work. Every step is written to the trace as it
 happens, so even a run that crashes leaves a record of what was sent.
 """
 
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
-from collections.abc import Sequence
 
 from email_agent.mail.mail_provider import DataOrigin, MailProvider
 from email_agent.model.model_client import (
@@ -22,7 +22,7 @@ from email_agent.model.model_client import (
     UserMessage,
 )
 from email_agent.router import ModelRouter
-from email_agent.tools.tool import ToolError, ToolOutcome, Tool
+from email_agent.tools.tool import Tool, ToolError, ToolOutcome
 from email_agent.trace import Trace
 
 
@@ -60,9 +60,11 @@ def run_agent(
 ) -> RunResult:
     """Run the agent on `task` against `mailbox`, until the model stops or the limit.
 
-    `max_iterations` caps the model calls. Tools run only on a `tool_use` reply, and
-    not after the last allowed call, because their results could never go back. A
-    tool error goes back to the model as a result, and the run continues.
+    The model is offered `tools`, in their order, and only they can run: the caller
+    picks the tool set. `max_iterations` caps the model calls. Tools run only on a
+    `tool_use` reply, and not after the last allowed call, because their results could
+    never go back. A tool error goes back to the model as a result, and the run
+    continues.
 
     The run's origins start from the mailbox's, so its first request is tagged by the
     mailbox's data before any tool has run. Raises RoutingError if the router allows

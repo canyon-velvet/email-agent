@@ -6,7 +6,10 @@ The loop calls a tool with the arguments the model wrote, as a plain dict:
       validate the arguments against the tool's input model
       run the tool's own work
       turn the expected failures (bad arguments, an unknown ID) into a ToolError
-      tag the outcome, errors included, with the mailbox's data origin
+      tag the outcome, errors included, with the tool's origin_of(output)
+
+A tool gets what it works on from whoever builds it: a mail tool its mailbox, and so
+on. The caller chooses the tool set and hands it to the loop.
 
 Inputs, outputs and errors are pydantic models, because they cross the boundary with
 the model: arguments arrive as JSON it wrote, and outputs go back as JSON it reads.
@@ -57,11 +60,11 @@ class ToolOutcome:
 
 
 class Tool(ABC):
-    """An agent tool that works on a mailbox.
+    """An agent tool.
 
     Each subclass sets `name`, `description` (a prompt: what the tool does, when to
-    use it, what it returns) and `input_model`, and writes `run`. Everything else,
-    validation, errors and origin tagging, comes from `call`.
+    use it, what it returns) and `input_model`, and writes `run` and `origin_of`.
+    Everything else, validation, errors and origin tagging, comes from `call`.
     """
 
     name: ClassVar[str]
@@ -88,13 +91,15 @@ class Tool(ABC):
                 for error in e.errors()
             )
             message = f'Invalid arguments ({problems}). Fix them and call {self.name} again.'
-            return ToolOutcome(ToolError(error='invalid_arguments', message=message), self.origin_of(e))
+            error = ToolError(error='invalid_arguments', message=message)
+            return ToolOutcome(error, self.origin_of(error))
 
         try:
             output = self.run(args)
         except MessageNotFoundError as e:
             message = f"No message with ID '{e}'. Use an ID from fetch_unread_emails."
-            return ToolOutcome(ToolError(error='not_found', message=message), self.origin_of(e))
+            error = ToolError(error='not_found', message=message)
+            return ToolOutcome(error, self.origin_of(error))
         return ToolOutcome(output, self.origin_of(output))
 
     @abstractmethod
@@ -106,11 +111,20 @@ class Tool(ABC):
         ...
 
     @abstractmethod
-    def origin_of(self, output: BaseModel) -> DataOrigin: ...
+    def origin_of(self, output: BaseModel) -> DataOrigin:
+        """Where the data in `output` came from (a ToolError included), for the router.
+
+        There is no default: a tool that didn't say could pass real email off as safe
+        for the cloud, so a subclass without it can't be created.
+        """
+        ...
+
 
 class MailTool(Tool):
+    """A tool that works on a mailbox: everything it returns has the mailbox's origin."""
+
     def __init__(self, mailbox: MailProvider) -> None:
         self._mailbox = mailbox
 
-    def origin_of(self, output):
+    def origin_of(self, output: BaseModel) -> DataOrigin:
         return self._mailbox.data_origin

@@ -10,7 +10,7 @@ import unicodedata
 from pydantic import BaseModel, Field, field_validator
 
 from email_agent.mail.mail_provider import SYSTEM_LABELS
-from email_agent.tools.tool import Tool, ToolInput, MailTool
+from email_agent.tools.tool import MailTool, ToolInput
 
 
 class LabelChange(BaseModel):

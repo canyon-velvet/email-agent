@@ -12,8 +12,8 @@ from email_agent.agent import RunResult, run_agent
 from email_agent.mail import Draft, MailProvider
 from email_agent.prompts import TRIAGE_SYSTEM_PROMPT, TRIAGE_TASK
 from email_agent.router import ModelRouter
-from email_agent.trace import Trace
 from email_agent.tools import MAIL_TOOLS
+from email_agent.trace import Trace
 
 
 @dataclass(frozen=True)
@@ -70,7 +70,12 @@ def run_triage(mailbox: MailProvider, router: ModelRouter, trace: Trace) -> Tria
     before_drafts_count = len(mailbox.list_drafts())
 
     result = run_agent(
-        TRIAGE_TASK, tools=[cls(mailbox) for cls in MAIL_TOOLS], mailbox=mailbox, router=router, trace=trace, system=TRIAGE_SYSTEM_PROMPT
+        TRIAGE_TASK,
+        tools=[cls(mailbox) for cls in MAIL_TOOLS],
+        mailbox=mailbox,
+        router=router,
+        trace=trace,
+        system=TRIAGE_SYSTEM_PROMPT,
     )
     after = mailbox.snapshot()
     drafts = mailbox.list_drafts()[before_drafts_count:]  # drafts are listed oldest first

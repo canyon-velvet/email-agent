@@ -4,7 +4,7 @@ from dataclasses import asdict
 
 from pydantic import BaseModel, Field
 
-from email_agent.tools.tool import Tool, ToolInput, MailTool
+from email_agent.tools.tool import MailTool, ToolInput
 
 
 class EmailSummary(BaseModel):

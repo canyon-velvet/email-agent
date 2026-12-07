@@ -10,7 +10,7 @@ from email_agent.tools.action_tools import (
     TrashEmail,
 )
 from email_agent.tools.inbox_tools import FetchUnreadEmails, ReadEmail
-from email_agent.tools.tool import Tool, ToolError, ToolInput, ToolOutcome, MailTool
+from email_agent.tools.tool import MailTool, Tool, ToolError, ToolInput, ToolOutcome
 
 # Every tool the agent is offered, in the order the model sees them: the inbox tools,
 # then the triage actions. All are eager until the tool registry (M3). A tool added
