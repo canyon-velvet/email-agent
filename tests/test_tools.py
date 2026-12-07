@@ -3,11 +3,11 @@
 from dataclasses import asdict
 
 import pytest
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from email_agent.mail import FixtureProvider, MailProvider
+from email_agent.mail import DataOrigin, FixtureProvider, MailProvider
 from email_agent.model import ToolSchema
-from email_agent.tools import FetchUnreadEmails, ReadEmail, Tool, ToolError
+from email_agent.tools import FetchUnreadEmails, ReadEmail, Tool, ToolError, ToolInput
 
 LUNCH = '19a8f3c2b1d04e01'  # an unread message in the contract mailbox
 
@@ -87,6 +87,37 @@ def test_an_unknown_message_id_returns_a_tool_error_saying_what_to_do(mailbox):
     assert outcome.output.error == 'not_found'
     assert 'no-such-id' in outcome.output.message
     assert 'fetch_unread_emails' in outcome.output.message  # where a valid ID comes from
+
+
+class Found(BaseModel):
+    text: str
+
+
+class Lookup(Tool):
+    """A tool whose origin depends on its output, as a memory search's will: an error
+    holds no data, a result does."""
+
+    name = 'lookup'
+    description = 'Look something up.'
+    input_model = ToolInput
+
+    def run(self, args: ToolInput) -> Found:
+        return Found(text='Priya leads the Atlas project.')
+
+    def origin_of(self, output: BaseModel) -> DataOrigin:
+        return 'public' if isinstance(output, ToolError) else 'email_content'
+
+
+def test_a_tool_tags_each_outcome_by_its_own_origin_of_errors_included():
+    found = Lookup().call({'reason': 'Look it up.'})
+    error = Lookup().call({})  # no reason: invalid arguments
+
+    assert (found.output, found.origin) == (
+        Found(text='Priya leads the Atlas project.'),
+        'email_content',
+    )
+    assert isinstance(error.output, ToolError)
+    assert error.origin == 'public'  # origin_of was given the ToolError itself
 
 
 @pytest.mark.parametrize('origin', ['synthetic', 'email_content'])  # fixture, real mailbox

@@ -1,7 +1,7 @@
 """Triage: one agent run on the unread mail, and what it changed in the mailbox.
 
-The agent loop is general: the triage task and system prompt are what make a run a
-triage. What changed is worked out by code, from mailbox snapshots taken before and
+The agent loop is general: the triage task, system prompt and mail tools are what make
+a run a triage. What changed is worked out by code, from mailbox snapshots taken before and
 after the run, not from what the model says it did, so the CLI can show it and evals
 can score it.
 """
@@ -12,6 +12,7 @@ from email_agent.agent import RunResult, run_agent
 from email_agent.mail import Draft, MailProvider
 from email_agent.prompts import TRIAGE_SYSTEM_PROMPT, TRIAGE_TASK
 from email_agent.router import ModelRouter
+from email_agent.tools import MAIL_TOOLS
 from email_agent.trace import Trace
 
 
@@ -69,7 +70,12 @@ def run_triage(mailbox: MailProvider, router: ModelRouter, trace: Trace) -> Tria
     before_drafts_count = len(mailbox.list_drafts())
 
     result = run_agent(
-        TRIAGE_TASK, mailbox=mailbox, router=router, trace=trace, system=TRIAGE_SYSTEM_PROMPT
+        TRIAGE_TASK,
+        tools=[cls(mailbox) for cls in MAIL_TOOLS],
+        mailbox=mailbox,
+        router=router,
+        trace=trace,
+        system=TRIAGE_SYSTEM_PROMPT,
     )
     after = mailbox.snapshot()
     drafts = mailbox.list_drafts()[before_drafts_count:]  # drafts are listed oldest first

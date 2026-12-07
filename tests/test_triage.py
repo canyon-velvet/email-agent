@@ -349,6 +349,30 @@ def test_run_triage_reports_only_what_this_run_changed(contract_mailbox, tmp_pat
     assert model.requests[0].system == TRIAGE_SYSTEM_PROMPT
 
 
+def test_triage_offers_exactly_the_mail_tools_in_order_and_none_can_send(
+    contract_mailbox, tmp_path
+):
+    # Least privilege: a new tool, such as one that sends or forwards mail, fails this
+    # test until it's added here on purpose.
+    model = CloudScript([says('Nothing to do.')])
+
+    run_triage(
+        FixtureProvider(contract_mailbox), ModelRouter({'cloud': model}), start_run(tmp_path)
+    )
+
+    assert [tool.name for tool in model.requests[0].tools] == [
+        'fetch_unread_emails',
+        'read_email',
+        'star_email',
+        'mark_as_read',
+        'archive_email',
+        'apply_label',
+        'report_spam',
+        'trash_email',
+        'draft_reply',
+    ]
+
+
 def test_changes_list_each_changed_message_once_in_mailbox_order():
     before = {
         'a': frozenset({'INBOX', 'UNREAD'}),

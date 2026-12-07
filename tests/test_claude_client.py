@@ -34,6 +34,7 @@ from email_agent.model import (
 )
 from email_agent.model.claude_client import ClaudeClient
 from email_agent.router import ModelRouter
+from email_agent.tools import MAIL_TOOLS
 from email_agent.trace import start_run
 
 KEY = 'sk-ant-test-0123456789-SECRET'
@@ -407,10 +408,12 @@ def test_a_run_through_the_loop_records_claudes_thinking_and_never_the_key(
     }
     api = FakeAPI(message(THINKING, fetch, stop_reason='tool_use'), message(TEXT))
     trace = start_run(tmp_path)
+    mailbox = FixtureProvider(contract_mailbox)
 
     result = run_agent(
         TASK,
-        mailbox=FixtureProvider(contract_mailbox),
+        tools=[cls(mailbox) for cls in MAIL_TOOLS],
+        mailbox=mailbox,
         router=ModelRouter({'cloud': claude(api)}),
         trace=trace,
         system=SYSTEM,

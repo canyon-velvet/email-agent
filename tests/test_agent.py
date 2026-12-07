@@ -7,9 +7,10 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
+from pydantic import BaseModel
 
 from email_agent.agent import RunResult, run_agent
-from email_agent.mail import DataOrigin, FixtureProvider
+from email_agent.mail import DataOrigin, FixtureProvider, MailProvider
 from email_agent.model import (
     AssistantMessage,
     ModelReply,
@@ -23,6 +24,7 @@ from email_agent.model import (
     UserMessage,
 )
 from email_agent.router import ModelRouter, RoutingError
+from email_agent.tools import MAIL_TOOLS, ReadEmail, Tool, ToolInput
 from email_agent.trace import TraceEvent, read_trace, start_run
 
 SYSTEM = 'You triage email.'
@@ -59,16 +61,24 @@ def mailbox(contract_mailbox) -> FixtureProvider:
     return FixtureProvider(contract_mailbox)
 
 
+def mail_tools(mailbox: MailProvider) -> list[Tool]:
+    return [cls(mailbox) for cls in MAIL_TOOLS]
+
+
 @pytest.fixture
 def run_script(mailbox, tmp_path):
-    """Run the agent on the fixture mailbox, with a cloud model that replies as scripted."""
+    """Run the agent on the fixture mailbox, with a cloud model that replies as scripted.
 
-    def run(*replies: ModelReply, max_iterations: int = 20) -> Run:
+    It gets the mail tools, unless `tools` says otherwise.
+    """
+
+    def run(*replies: ModelReply, max_iterations: int = 20, tools: list[Tool] | None = None) -> Run:
         model = ScriptedModelClient(replies)
         router = SpyRouter({'cloud': model})
         trace = start_run(tmp_path)
         result = run_agent(
             TASK,
+            tools=mail_tools(mailbox) if tools is None else tools,
             mailbox=mailbox,
             router=router,
             trace=trace,
@@ -310,6 +320,7 @@ def test_a_crash_mid_run_still_leaves_what_was_asked_in_the_trace(
     with pytest.raises(crash) as raised:
         run_agent(
             TASK,
+            tools=mail_tools(mailbox),
             mailbox=mailbox,
             router=ModelRouter({'cloud': ScriptedModelClient(script)}),
             trace=trace,
@@ -393,22 +404,76 @@ def test_every_mailbox_change_is_in_the_trace_with_the_call_that_caused_it(run_s
     assert drafts == [d.id for d in mailbox.list_drafts()]
 
 
-def test_the_agent_is_offered_exactly_the_mail_tools_and_none_can_send(run_script):
-    # Least privilege: a new tool, such as one that sends or forwards mail, fails
-    # this test until it's added here on purpose.
-    run = run_script(says('Nothing to do.'))
+class Note(BaseModel):
+    text: str
 
-    assert {tool.name for tool in run.model.requests[0].tools} == {
-        'fetch_unread_emails',
-        'read_email',
-        'star_email',
-        'mark_as_read',
-        'archive_email',
-        'apply_label',
-        'report_spam',
-        'trash_email',
-        'draft_reply',
-    }
+
+class Recall(Tool):
+    """A tool that isn't about the mailbox and needs none: it returns something learned
+    from real email, as a memory search could."""
+
+    name = 'recall'
+    description = 'Recall what you know about a project.'
+    input_model = ToolInput
+
+    def run(self, args: ToolInput) -> Note:
+        return Note(text='Priya leads the Atlas project.')
+
+    def origin_of(self, output: BaseModel) -> DataOrigin:
+        return 'email_content'
+
+
+def test_the_agent_offers_and_runs_only_the_tools_it_is_given(run_script, mailbox):
+    # The caller picks the tool set (triage's test pins which), not the loop.
+    run = run_script(
+        wants(call('c1', 'fetch_unread_emails')), says('Done.'), tools=[ReadEmail(mailbox)]
+    )
+
+    assert [tool.name for tool in run.model.requests[0].tools] == ['read_email']
+    [result] = results_sent_in(run, 1).results
+    assert result.is_error
+    assert json.loads(result.content)['error'] == 'unknown_tool'
+
+
+def test_a_tools_own_origin_routes_the_next_request(mailbox, tmp_path):
+    # A fixture run may use the cloud model until a tool returns data from real email;
+    # from then on the run stays on the local model.
+    cloud = ScriptedModelClient([wants(call('c1', 'recall'))])
+    local = ScriptedModelClient([says('Done.')])
+    trace = start_run(tmp_path)
+
+    run_agent(
+        TASK,
+        tools=[Recall()],
+        mailbox=mailbox,
+        router=ModelRouter({'cloud': cloud, 'local': local}),
+        trace=trace,
+        system=SYSTEM,
+    )
+
+    events = read_trace(tmp_path, trace.run_id)
+    assert [e.payload['origin'] for e in events if e.type == 'tool_output'] == ['email_content']
+    requests = [e.payload for e in events if e.type == 'model_request']
+    assert [(r['tag'], r['destination']) for r in requests] == [
+        ('synthetic', 'cloud'),
+        ('email_content', 'local'),
+    ]
+    assert (len(cloud.requests), len(local.requests)) == (1, 1)
+
+
+def test_a_tool_must_say_where_its_data_comes_from():
+    # No default origin: a tool that forgot to say would otherwise pass real email off
+    # as safe for the cloud.
+    class Forgetful(Tool):
+        name = 'forgetful'
+        description = 'Forgets to say where its data comes from.'
+        input_model = ToolInput
+
+        def run(self, args: ToolInput) -> Note:
+            return Note(text='')
+
+    with pytest.raises(TypeError, match='origin_of'):
+        Forgetful()  # pyright: ignore[reportAbstractUsage]
 
 
 def test_every_request_is_routed_with_the_origin_of_everything_so_far(run_script):
@@ -432,6 +497,7 @@ def test_real_email_with_only_a_cloud_model_is_refused_before_any_model_call(mai
     with pytest.raises(RoutingError):
         run_agent(
             TASK,
+            tools=mail_tools(mailbox),
             mailbox=mailbox,
             router=ModelRouter({'cloud': model}),
             trace=start_run(tmp_path),

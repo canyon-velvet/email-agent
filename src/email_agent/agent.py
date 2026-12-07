@@ -7,6 +7,7 @@ tool calls, and the loop does the work. Every step is written to the trace as it
 happens, so even a run that crashes leaves a record of what was sent.
 """
 
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -21,8 +22,7 @@ from email_agent.model.model_client import (
     UserMessage,
 )
 from email_agent.router import ModelRouter
-from email_agent.tools import MAIL_TOOLS
-from email_agent.tools.tool import ToolError, ToolOutcome
+from email_agent.tools.tool import Tool, ToolError, ToolOutcome
 from email_agent.trace import Trace
 
 
@@ -51,24 +51,27 @@ def as_json(message: Message) -> dict[str, Any]:
 def run_agent(
     task: str,
     *,
+    tools: Sequence[Tool],
     mailbox: MailProvider,
     router: ModelRouter,
     trace: Trace,
     system: str,
     max_iterations: int = 20,
 ) -> RunResult:
-    """Run the agent on `task` against `mailbox`, until the model stops or the limit.
+    """Run the agent on `task` with `tools`, until the model stops or the limit.
 
-    `max_iterations` caps the model calls. Tools run only on a `tool_use` reply, and
-    not after the last allowed call, because their results could never go back. A
-    tool error goes back to the model as a result, and the run continues.
+    The model is offered `tools`, in their order, and only they can run: the caller
+    picks the tool set. `max_iterations` caps the model calls. Tools run only on a
+    `tool_use` reply, and not after the last allowed call, because their results could
+    never go back. A tool error goes back to the model as a result, and the run
+    continues.
 
     The run's origins start from the mailbox's, so its first request is tagged by the
     mailbox's data before any tool has run. Raises RoutingError if the router allows
     a request nowhere: a real mailbox with only a cloud model fails before any call.
     """
-    tools = {cls.name: cls(mailbox) for cls in MAIL_TOOLS}
-    schemas = tuple(tool.schema() for tool in tools.values())
+    schemas = tuple(tool.schema() for tool in tools)
+    by_name = {tool.name: tool for tool in tools}
     origins: list[DataOrigin] = [mailbox.data_origin]
     history: list[Message] = [UserMessage(task)]
 
@@ -105,10 +108,10 @@ def run_agent(
 
         results: list[ToolResult] = []
         for call in reply.message.tool_calls:
-            tool = tools.get(call.name)
+            tool = by_name.get(call.name)
             trace.append('tool_call', asdict(call))
             if tool is None:
-                message = f"No tool named '{call.name}'. Use one of: {', '.join(tools)}."
+                message = f"No tool named '{call.name}'. Use one of: {', '.join(by_name)}."
                 outcome = ToolOutcome(ToolError(error='unknown_tool', message=message), 'public')
             else:
                 outcome = tool.call(call.arguments)
