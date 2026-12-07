@@ -5,6 +5,7 @@ draft could erase or rewrite lines already on screen, bidi controls can make tex
 in a different order from what it says, and a newline in model text could forge a line.
 """
 
+import dataclasses
 import json
 import re
 import unicodedata
@@ -14,7 +15,7 @@ import pytest
 from typer.testing import CliRunner
 
 from email_agent.cli import app
-from email_agent.mail import Message, MessageSummary
+from email_agent.mail import FixtureProvider, Message, MessageSummary
 from email_agent.model import (
     AssistantMessage,
     ModelReply,
@@ -168,6 +169,7 @@ TRIAGE_SOURCES = {
         BIDI_ONLY,
     ),
     'summary': ([says(HOSTILE)], HOSTILE),
+    'question': ([acts_on_invoice('ask_user', question=HOSTILE), says('Done.')], HOSTILE),
 }
 
 
@@ -175,17 +177,52 @@ TRIAGE_SOURCES = {
 def test_triage_escapes_control_characters(source, triage):
     replies, hostile = TRIAGE_SOURCES[source]
 
-    result = triage(CloudScript(replies))
+    result = triage(CloudScript(replies), terminal=True, stdin='Yes.\n')
 
     assert result.exit_code == 0, result.output
     assert_escaped(result.stdout, hostile)
 
 
-def test_model_text_cannot_forge_a_change_or_the_run_id(triage):
-    fake_change = f'{INVOICE}  Invoice 1042 for November  -SPAM'
-    model = CloudScript([says(f'All done.\n{fake_change}\nRun ID: fake')])
+class WithHeaders(FixtureProvider):
+    """The contract mailbox, with headers of every message replaced."""
 
-    result = triage(model)
+    def __init__(self, path: Path, **headers: str) -> None:
+        super().__init__(path)
+        self.headers = headers
+
+    def list_unread(self) -> list[MessageSummary]:
+        return [dataclasses.replace(s, **self.headers) for s in super().list_unread()]
+
+    def get_message(self, message_id: str) -> Message:
+        return dataclasses.replace(super().get_message(message_id), **self.headers)
+
+
+@pytest.mark.parametrize('header', ['sender', 'subject'])
+def test_a_question_shows_its_messages_headers_escaped(
+    header, triage, contract_mailbox, monkeypatch
+):
+    mailbox = WithHeaders(contract_mailbox, **{header: HOSTILE})
+    monkeypatch.setattr('email_agent.cli.open_mailbox', lambda config: mailbox)
+    model = CloudScript([acts_on_invoice('ask_user', question='Label it?'), says('Done.')])
+
+    result = triage(model, terminal=True, stdin='Yes.\n')
+
+    assert result.exit_code == 0, result.output
+    assert_escaped(result.stdout, HOSTILE)
+
+
+FORGED = f'{INVOICE}  Invoice 1042 for November  -SPAM\nRun ID: fake'
+FORGING_SOURCES = {
+    'summary': [says(f'All done.\n{FORGED}')],
+    'question': [acts_on_invoice('ask_user', question=f'Label it?\n{FORGED}'), says('Done.')],
+}
+
+
+@pytest.mark.parametrize('source', FORGING_SOURCES)
+def test_model_text_cannot_forge_a_change_or_the_run_id(source, triage):
+    model = CloudScript(FORGING_SOURCES[source])
+
+    result = triage(model, terminal=True, stdin='Yes.\n')
 
     assert result.exit_code == 0, result.output
     assert not any(line.startswith(INVOICE) for line in result.stdout.splitlines())
