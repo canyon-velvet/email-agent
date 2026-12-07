@@ -1,7 +1,7 @@
 """Triage: one agent run on the unread mail, and what it changed in the mailbox.
 
-The agent loop is general: the triage task and system prompt are what make a run a
-triage. What changed is worked out by code, from mailbox snapshots taken before and
+The agent loop is general: the triage task, system prompt and mail tools are what make
+a run a triage. What changed is worked out by code, from mailbox snapshots taken before and
 after the run, not from what the model says it did, so the CLI can show it and evals
 can score it.
 """

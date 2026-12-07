@@ -58,7 +58,7 @@ def run_agent(
     system: str,
     max_iterations: int = 20,
 ) -> RunResult:
-    """Run the agent on `task` against `mailbox`, until the model stops or the limit.
+    """Run the agent on `task` with `tools`, until the model stops or the limit.
 
     The model is offered `tools`, in their order, and only they can run: the caller
     picks the tool set. `max_iterations` caps the model calls. Tools run only on a

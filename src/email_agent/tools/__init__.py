@@ -12,9 +12,9 @@ from email_agent.tools.action_tools import (
 from email_agent.tools.inbox_tools import FetchUnreadEmails, ReadEmail
 from email_agent.tools.tool import MailTool, Tool, ToolError, ToolInput, ToolOutcome
 
-# Every tool the agent is offered, in the order the model sees them: the inbox tools,
-# then the triage actions. All are eager until the tool registry (M3). A tool added
-# here is a new power for the agent, so its test pins this exact set.
+# The mail tools triage offers, in the order the model sees them: the inbox tools, then
+# the triage actions. All are eager until the tool registry (M3). A tool added here is
+# a new power for the agent, so test_triage pins this exact list.
 MAIL_TOOLS: tuple[type[MailTool], ...] = (
     FetchUnreadEmails,
     ReadEmail,
