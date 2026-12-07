@@ -68,9 +68,6 @@ class Tool(ABC):
     description: ClassVar[str]
     input_model: ClassVar[type[ToolInput]]
 
-    def __init__(self, mailbox: MailProvider) -> None:
-        self._mailbox = mailbox
-
     @classmethod
     def schema(cls) -> ToolSchema:
         """Describe this tool for a model request, with its input model's JSON schema."""
@@ -82,7 +79,6 @@ class Tool(ABC):
         Bad arguments or an unknown message ID come back as a ToolError, never an
         exception. Any other exception is a bug, and is raised.
         """
-        origin = self._mailbox.data_origin
         try:
             args = self.input_model.model_validate(arguments)
         except ValidationError as e:
@@ -92,14 +88,14 @@ class Tool(ABC):
                 for error in e.errors()
             )
             message = f'Invalid arguments ({problems}). Fix them and call {self.name} again.'
-            return ToolOutcome(ToolError(error='invalid_arguments', message=message), origin)
+            return ToolOutcome(ToolError(error='invalid_arguments', message=message), self.origin_of(e))
 
         try:
             output = self.run(args)
         except MessageNotFoundError as e:
             message = f"No message with ID '{e}'. Use an ID from fetch_unread_emails."
-            return ToolOutcome(ToolError(error='not_found', message=message), origin)
-        return ToolOutcome(output, origin)
+            return ToolOutcome(ToolError(error='not_found', message=message), self.origin_of(e))
+        return ToolOutcome(output, self.origin_of(output))
 
     @abstractmethod
     def run(self, args: Any) -> BaseModel:
@@ -108,3 +104,13 @@ class Tool(ABC):
         Raise MessageNotFoundError for an unknown ID; `call` reports it to the model.
         """
         ...
+
+    @abstractmethod
+    def origin_of(self, output: BaseModel) -> DataOrigin: ...
+
+class MailTool(Tool):
+    def __init__(self, mailbox: MailProvider) -> None:
+        self._mailbox = mailbox
+
+    def origin_of(self, output):
+        return self._mailbox.data_origin

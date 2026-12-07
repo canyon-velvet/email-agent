@@ -10,7 +10,7 @@ import unicodedata
 from pydantic import BaseModel, Field, field_validator
 
 from email_agent.mail.mail_provider import SYSTEM_LABELS
-from email_agent.tools.tool import Tool, ToolInput
+from email_agent.tools.tool import Tool, ToolInput, MailTool
 
 
 class LabelChange(BaseModel):
@@ -82,7 +82,7 @@ class DraftReplyInput(MessageInput):
     )
 
 
-class StarEmail(Tool):
+class StarEmail(MailTool):
     name = 'star_email'
     description = (
         'Star a message. It stays in the inbox, and its read state is unchanged. Returns '
@@ -95,7 +95,7 @@ class StarEmail(Tool):
         return LabelChange(message_id=args.message_id, added=['STARRED'])
 
 
-class MarkAsRead(Tool):
+class MarkAsRead(MailTool):
     name = 'mark_as_read'
     description = (
         'Mark a message as read. It stays in the inbox unless you also archive it. '
@@ -108,7 +108,7 @@ class MarkAsRead(Tool):
         return LabelChange(message_id=args.message_id, removed=['UNREAD'])
 
 
-class ArchiveEmail(Tool):
+class ArchiveEmail(MailTool):
     name = 'archive_email'
     description = (
         'Archive a message: remove it from the inbox. It keeps its other labels and is '
@@ -121,7 +121,7 @@ class ArchiveEmail(Tool):
         return LabelChange(message_id=args.message_id, removed=['INBOX'])
 
 
-class ReportSpam(Tool):
+class ReportSpam(MailTool):
     name = 'report_spam'
     description = (
         'Report a message as spam: move it out of the inbox into spam. Use it for scams, '
@@ -135,7 +135,7 @@ class ReportSpam(Tool):
         return LabelChange(message_id=args.message_id, added=['SPAM'], removed=['INBOX'])
 
 
-class TrashEmail(Tool):
+class TrashEmail(MailTool):
     name = 'trash_email'
     description = (
         'Move a message to the trash. It leaves the inbox listing, and keeps its other '
@@ -151,7 +151,7 @@ class TrashEmail(Tool):
         return LabelChange(message_id=args.message_id, added=['TRASH'])
 
 
-class ApplyLabel(Tool):
+class ApplyLabel(MailTool):
     name = 'apply_label'
     description = (
         'Add a user label to a message, such as "Finance" or "Travel", creating the label '
@@ -165,7 +165,7 @@ class ApplyLabel(Tool):
         return LabelChange(message_id=args.message_id, added=[args.label_name])
 
 
-class DraftReply(Tool):
+class DraftReply(MailTool):
     name = 'draft_reply'
     description = (
         'Write a reply to a message and save it as a draft on its thread, for the user '

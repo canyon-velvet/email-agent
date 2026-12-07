@@ -4,7 +4,7 @@ from dataclasses import asdict
 
 from pydantic import BaseModel, Field
 
-from email_agent.tools.tool import Tool, ToolInput
+from email_agent.tools.tool import Tool, ToolInput, MailTool
 
 
 class EmailSummary(BaseModel):
@@ -42,7 +42,7 @@ class ReadEmailInput(ToolInput):
     )
 
 
-class FetchUnreadEmails(Tool):
+class FetchUnreadEmails(MailTool):
     name = 'fetch_unread_emails'
     description = (
         'List the unread messages in the inbox, newest first. Each has its ID, sender, '
@@ -62,7 +62,7 @@ class FetchUnreadEmails(Tool):
         return UnreadEmails(emails=emails)
 
 
-class ReadEmail(Tool):
+class ReadEmail(MailTool):
     name = 'read_email'
     description = (
         'Read one message in full: sender, recipients, date, subject and the body as '
