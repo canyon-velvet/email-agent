@@ -90,8 +90,8 @@ def test_a_scripted_user_gives_its_answers_in_order_and_records_every_question()
     )
     user = ScriptedUser([ANSWER, None])  # None: no one answered
 
-    assert user.ask(ABOUT_INVOICE) == ANSWER
-    assert user.ask(other) is None
+    assert user.answer(ABOUT_INVOICE) == ANSWER
+    assert user.answer(other) is None
     assert user.questions == [ABOUT_INVOICE, other]
 
 
@@ -99,7 +99,7 @@ def test_a_scripted_user_asked_once_too_often_fails_loudly():
     user = ScriptedUser([])
 
     with pytest.raises(ScriptExhaustedError):
-        user.ask(ABOUT_INVOICE)
+        user.answer(ABOUT_INVOICE)
     assert user.questions == [ABOUT_INVOICE]  # the question that ran out is recorded too
 
 
