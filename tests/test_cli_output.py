@@ -180,7 +180,7 @@ def test_triage_escapes_control_characters(source, triage):
     result = triage(CloudScript(replies), terminal=True, stdin='Yes.\n')
 
     assert result.exit_code == 0, result.output
-    assert_escaped(result.stdout, hostile)
+    assert_escaped(result.output, hostile)  # stdout and stderr, as the terminal shows them
 
 
 class WithHeaders(FixtureProvider):
@@ -208,7 +208,7 @@ def test_a_question_shows_its_messages_headers_escaped(
     result = triage(model, terminal=True, stdin='Yes.\n')
 
     assert result.exit_code == 0, result.output
-    assert_escaped(result.stdout, HOSTILE)
+    assert_escaped(result.output, HOSTILE)
 
 
 FORGED = f'{INVOICE}  Invoice 1042 for November  -SPAM\nRun ID: fake'
@@ -225,8 +225,9 @@ def test_model_text_cannot_forge_a_change_or_the_run_id(source, triage):
     result = triage(model, terminal=True, stdin='Yes.\n')
 
     assert result.exit_code == 0, result.output
-    assert not any(line.startswith(INVOICE) for line in result.stdout.splitlines())
-    run_ids = re.findall(r'^Run ID: (\S+)$', result.stdout, re.MULTILINE)
+    out = result.output  # stdout and stderr, as the terminal shows them
+    assert not any(line.startswith(INVOICE) for line in out.splitlines())
+    run_ids = re.findall(r'^Run ID: (\S+)$', out, re.MULTILINE)
     assert len(run_ids) == 1 and run_ids[0] != 'fake'
 
 

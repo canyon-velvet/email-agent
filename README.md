@@ -49,7 +49,7 @@ uv run --env-file .env email-agent triage --config examples/config.toml
 
 It prints the model's summary (one line per message: what it did, and why), then what actually changed (labels added and removed, drafts created), then the run ID. `uv run email-agent trace show <run-id>` shows every step of that run: each request, reply, and tool call with its reason. Drafts are never sent, and the fixture mailbox keeps changes in memory only, so every run starts from the same mail.
 
-When the right action for a message is your choice and the message doesn't make it clear, the agent may stop and ask you one question, shown under the message's sender and subject. Type your answer and press Enter; the trace keeps both. With no terminal (under cron, or with piped input) or at the end of input (Ctrl-D), no one can answer: the agent is told so, and carries on without asking again.
+When the right action for a message is your choice and the message doesn't make it clear, the agent may stop and ask you one question, shown under the message's sender and subject. Type your answer and press Enter; the trace keeps both. Questions go to stderr, so you still see them when you send the report to a file. With no terminal (under cron, or with piped input) or at the end of input (Ctrl-D), no one can answer: the agent is told so, and told not to ask again in this run.
 
 ## Trace retention
 

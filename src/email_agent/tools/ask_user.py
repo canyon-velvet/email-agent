@@ -7,8 +7,8 @@ from email_agent.tools.tool import MailTool, ToolError, ToolInput
 from email_agent.user import Question, User
 
 NO_ANSWER = (
-    'No one is there to answer. Decide from the message alone, or leave it '
-    "unchanged, and don't ask again in this run."
+    'No one is there to answer. Decide from the message alone, leave it unchanged if '
+    "that isn't enough, and don't ask again in this run."
 )
 
 

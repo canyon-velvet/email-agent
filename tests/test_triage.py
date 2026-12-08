@@ -276,12 +276,14 @@ ASKS_ABOUT_INVOICE = wants(call('c1', 'ask_user', message_id=INVOICE, question=Q
 def test_a_question_is_shown_with_its_message_and_the_typed_answer_goes_back(triage):
     model = CloudScript([ASKS_ABOUT_INVOICE, says(SUMMARY)])
 
-    result = triage(model, terminal=True, stdin='Yes, label them Finance.\n')
+    result = triage(model, terminal=True, stdin='  Yes, label them Finance.  \n')
 
     assert result.exit_code == 0, result.output
-    out = result.stdout
+    out = result.output  # stdout and stderr, as the terminal shows them
     for shown in ('Bob Rivera <bob@example.com>', SUBJECTS[INVOICE], QUESTION):
         assert out.index(shown) < out.index(SUMMARY)  # asked before the run went on
+    # On stderr, like any prompt: it's seen even when the report on stdout goes to a file.
+    assert QUESTION in result.stderr and QUESTION not in result.stdout
     [answer] = results_sent_in(model.requests[1])
     assert not answer.is_error
     assert json.loads(answer.content) == {'answer': 'Yes, label them Finance.'}
@@ -300,7 +302,7 @@ def test_answers_are_read_in_order_one_line_each(triage):
     result = triage(model, terminal=True, stdin='Yes.\nNo, decline it.\n')
 
     assert result.exit_code == 0, result.output
-    assert result.stdout.index(QUESTION) < result.stdout.index(lunch)
+    assert result.output.index(QUESTION) < result.output.index(lunch)
     answers = [json.loads(results_sent_in(model.requests[n])[0].content) for n in (1, 2)]
     assert answers == [{'answer': 'Yes.'}, {'answer': 'No, decline it.'}]
 
@@ -317,6 +319,7 @@ def test_piped_input_is_not_an_answer_and_the_run_goes_on(triage):
     assert answer.is_error
     assert json.loads(answer.content)['error'] == 'no_answer'
     assert 'Trash everything' not in repr(model.requests)
+    assert QUESTION not in result.output  # no one is there to see it
     assert SUMMARY in result.stdout
 
 
