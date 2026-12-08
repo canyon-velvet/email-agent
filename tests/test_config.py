@@ -19,7 +19,9 @@ EXAMPLE = Path(__file__).parent.parent / 'examples' / 'config.toml'
 SECRET = 'sk-ant-api03-pasted-by-mistake'
 
 
-def config_text(mailbox: Path | str, model: str = 'claude-opus-5-5') -> str:
+def config_text(
+    mailbox: Path | str, model: str = 'claude-opus-5-5', memory: str = 'memory/memory.db'
+) -> str:
     # TOML literal strings ('...') take a path as is, backslashes and all.
     return f"""
 [mail]
@@ -29,6 +31,9 @@ path = '{mailbox}'
 [models.agent]
 provider = 'claude'
 model = '{model}'
+
+[memory]
+path = '{memory}'
 """
 
 
@@ -161,6 +166,23 @@ def test_a_mailbox_path_may_start_from_the_home_folder(contract_mailbox, tmp_pat
     assert config.mail.path.resolve() == (tmp_path / 'mailbox').resolve()
 
 
+def test_a_relative_memory_path_is_relative_to_the_config_file(contract_mailbox, tmp_path):
+    (tmp_path / 'setup').mkdir()
+
+    config = load_config(write(tmp_path / 'setup', config_text(contract_mailbox)))
+
+    assert config.memory.path.is_absolute()
+    assert config.memory.path == (tmp_path / 'setup' / 'memory' / 'memory.db').resolve()
+
+
+def test_a_memory_path_may_start_from_the_home_folder(contract_mailbox, tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+
+    config = load_config(write(tmp_path, config_text(contract_mailbox, memory='~/memory.db')))
+
+    assert config.memory.path == (tmp_path / 'memory.db').resolve()
+
+
 def test_a_missing_config_file_is_named(tmp_path):
     path = tmp_path / 'nowhere.toml'
 
@@ -194,67 +216,81 @@ def test_a_toml_syntax_error_names_the_file_and_the_line(tmp_path):
 
 VALID_MAIL = "[mail]\nprovider = 'fixture'\npath = '{mailbox}'\n"
 VALID_AGENT = "[models.agent]\nprovider = 'claude'\nmodel = 'claude-opus-5-5'\n"
+VALID_MEMORY = "[memory]\npath = 'memory/memory.db'\n"
 
 
+# Each config is valid but for the problem named in its ID.
 @pytest.mark.parametrize(
     ('text', 'expected'),
     [
-        pytest.param(VALID_MAIL + "pathh = 'x'\n" + VALID_AGENT, ['mail.pathh'], id='unknown-key'),
         pytest.param(
-            VALID_MAIL + VALID_AGENT.replace('agent', 'agnet'),
+            VALID_MAIL + "pathh = 'x'\n" + VALID_AGENT + VALID_MEMORY,
+            ['mail.pathh'],
+            id='unknown-key',
+        ),
+        pytest.param(
+            VALID_MAIL + VALID_AGENT.replace('agent', 'agnet') + VALID_MEMORY,
             ['models.agnet', 'models.agent'],  # the misspelled role, and the missing one
             id='misspelled-role',
         ),
         pytest.param(
-            VALID_MAIL + VALID_AGENT + "[router]\npolicy = 'strict'\n",
+            VALID_MAIL + VALID_AGENT + VALID_MEMORY + "[router]\npolicy = 'strict'\n",
             ['router'],
             id='unknown-table',
         ),
         pytest.param(
-            VALID_MAIL.replace("'fixture'", "'gmail'") + VALID_AGENT,
+            VALID_MAIL.replace("'fixture'", "'gmail'") + VALID_AGENT + VALID_MEMORY,
             ['mail.provider', 'fixture'],  # what is allowed
             id='unknown-mail-provider',
         ),
         pytest.param(
-            VALID_MAIL + VALID_AGENT.replace("'claude'", "'openai'"),
+            VALID_MAIL + VALID_AGENT.replace("'claude'", "'openai'") + VALID_MEMORY,
             ['models.agent.provider', 'claude'],
             id='unknown-model-provider',
         ),
         pytest.param(
-            VALID_MAIL + "[models.agent]\nprovider = 'claude'\n",
+            VALID_MAIL + "[models.agent]\nprovider = 'claude'\n" + VALID_MEMORY,
             ['models.agent.model'],
             id='missing-model',
         ),
         pytest.param(
-            VALID_MAIL + VALID_AGENT.replace("'claude-opus-5-5'", "''"),
+            VALID_MAIL + VALID_AGENT.replace("'claude-opus-5-5'", "''") + VALID_MEMORY,
             ['models.agent.model'],
             id='blank-model',
         ),
         pytest.param(
-            VALID_MAIL + VALID_AGENT.replace("'claude-opus-5-5'", "'   '"),
+            VALID_MAIL + VALID_AGENT.replace("'claude-opus-5-5'", "'   '") + VALID_MEMORY,
             ['models.agent.model'],
             id='whitespace-model',
         ),
-        pytest.param(VALID_AGENT, ['mail'], id='missing-mail'),
+        pytest.param(VALID_AGENT + VALID_MEMORY, ['mail'], id='missing-mail'),
         pytest.param(
-            VALID_MAIL.replace('{mailbox}', 'no-such-mailbox') + VALID_AGENT,
+            VALID_MAIL.replace('{mailbox}', 'no-such-mailbox') + VALID_AGENT + VALID_MEMORY,
             ['mail.path', 'no-such-mailbox'],
             id='missing-mailbox',
         ),
         pytest.param(
-            VALID_MAIL.replace('{mailbox}', '') + VALID_AGENT,  # would be the config's folder
+            # A blank path would be the config's folder.
+            VALID_MAIL.replace('{mailbox}', '') + VALID_AGENT + VALID_MEMORY,
             ['mail.path'],
             id='blank-mailbox-path',
         ),
         pytest.param(
-            VALID_MAIL.replace('{mailbox}', '{mailbox}/messages.json') + VALID_AGENT,
+            VALID_MAIL.replace('{mailbox}', '{mailbox}/messages.json') + VALID_AGENT + VALID_MEMORY,
             ['mail.path', 'messages.json'],
             id='mailbox-is-a-file',
         ),
         pytest.param(
-            VALID_MAIL.replace('{mailbox}', '~nosuchuser-xyz/mailbox') + VALID_AGENT,
+            VALID_MAIL.replace('{mailbox}', '~nosuchuser-xyz/mailbox') + VALID_AGENT + VALID_MEMORY,
             ['mail.path', 'nosuchuser-xyz'],  # '~name' is that user's home: a slash forgotten
             id='unknown-home',
+        ),
+        pytest.param(VALID_MAIL + VALID_AGENT, ['memory'], id='missing-memory'),
+        pytest.param(
+            # A blank path would be the config's folder, which can't be a memory file.
+            VALID_MAIL + VALID_AGENT + VALID_MEMORY.replace("'memory/memory.db'", "''"),
+            ['memory.path'],
+            id='blank-memory-path',
         ),
     ],
 )

@@ -27,11 +27,12 @@ def contract_mailbox() -> Path:
 
 @pytest.fixture
 def config_file(contract_mailbox, tmp_path) -> Path:
-    """A run config for the contract mailbox and Claude Haiku 5.5."""
+    """A run config for the contract mailbox, Claude Haiku 5.5, and a memory in tmp_path."""
     path = tmp_path / 'config.toml'
     path.write_text(
         f"[mail]\nprovider = 'fixture'\npath = '{contract_mailbox}'\n\n"
-        "[models.agent]\nprovider = 'claude'\nmodel = 'claude-haiku-5-5'\n",
+        "[models.agent]\nprovider = 'claude'\nmodel = 'claude-haiku-5-5'\n\n"
+        "[memory]\npath = 'memory/memory.db'\n",
         encoding='utf-8',
     )
     return path

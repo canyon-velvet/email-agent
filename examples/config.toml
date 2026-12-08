@@ -11,3 +11,6 @@ path = "../tests/fixtures/mailboxes/contract"   # fake, Gmail-shaped mail
 [models.agent]                                  # the model that runs the triage loop
 provider = "claude"
 model = "claude-haiku-5-5"
+
+[memory]                                        # rules and facts kept between runs
+path = "../memory_db/memory.db"                 # git-ignored: memory can hold what mail says
