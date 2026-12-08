@@ -47,7 +47,7 @@ class ToolInput(BaseModel):
 class ToolError(BaseModel):
     """A failure the model can act on: what went wrong, and what to do next."""
 
-    error: Literal['invalid_arguments', 'not_found', 'unknown_tool']
+    error: Literal['invalid_arguments', 'not_found', 'unknown_tool', 'no_answer']
     message: str
 
 

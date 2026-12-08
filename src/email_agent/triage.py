@@ -12,8 +12,9 @@ from email_agent.agent import RunResult, run_agent
 from email_agent.mail import Draft, MailProvider
 from email_agent.prompts import TRIAGE_SYSTEM_PROMPT, TRIAGE_TASK
 from email_agent.router import ModelRouter
-from email_agent.tools import MAIL_TOOLS
+from email_agent.tools import MAIL_TOOLS, AskUser
 from email_agent.trace import Trace
+from email_agent.user import User
 
 
 @dataclass(frozen=True)
@@ -60,7 +61,7 @@ def mailbox_changes(
     return message_changes
 
 
-def run_triage(mailbox: MailProvider, router: ModelRouter, trace: Trace) -> TriageRun:
+def run_triage(mailbox: MailProvider, router: ModelRouter, trace: Trace, user: User) -> TriageRun:
     """Run the agent on the unread mail with the triage prompt, and diff the mailbox.
 
     Takes a started trace rather than a folder, so the caller still has the run ID if
@@ -68,10 +69,12 @@ def run_triage(mailbox: MailProvider, router: ModelRouter, trace: Trace) -> Tria
     """
     before = mailbox.snapshot()
     before_drafts_count = len(mailbox.list_drafts())
+    tools = [cls(mailbox) for cls in MAIL_TOOLS]
+    tools += [AskUser(mailbox, user)]
 
     result = run_agent(
         TRIAGE_TASK,
-        tools=[cls(mailbox) for cls in MAIL_TOOLS],
+        tools=tools,
         mailbox=mailbox,
         router=router,
         trace=trace,
