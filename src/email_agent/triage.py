@@ -1,7 +1,7 @@
 """Triage: one agent run on the unread mail, and what it changed in the mailbox.
 
-The agent loop is general: the triage task, system prompt and mail tools are what make
-a run a triage. What changed is worked out by code, from mailbox snapshots taken before and
+The agent loop is general: the triage task, system prompt and tools are what make a
+run a triage. What changed is worked out by code, from mailbox snapshots taken before and
 after the run, not from what the model says it did, so the CLI can show it and evals
 can score it.
 """
@@ -64,8 +64,9 @@ def mailbox_changes(
 def run_triage(mailbox: MailProvider, router: ModelRouter, trace: Trace, user: User) -> TriageRun:
     """Run the agent on the unread mail with the triage prompt, and diff the mailbox.
 
-    Takes a started trace rather than a folder, so the caller still has the run ID if
-    the run raises: RoutingError before any request, or ModelError from the model.
+    The agent gets the mail tools and ask_user, whose questions `user` answers. Takes a
+    started trace rather than a folder, so the caller still has the run ID if the run
+    raises: RoutingError before any request, or ModelError from the model.
     """
     before = mailbox.snapshot()
     before_drafts_count = len(mailbox.list_drafts())

@@ -107,6 +107,8 @@ class Tool(ABC):
         """Do the tool's work. `args` is already valid: an instance of `input_model`.
 
         Raise MessageNotFoundError for an unknown ID; `call` reports it to the model.
+        Any other expected failure, such as ask_user getting no answer, is returned as
+        a ToolError, which goes back to the model like any output.
         """
         ...
 
