@@ -2,6 +2,7 @@
 
 import json
 import re
+import sys
 import textwrap
 import unicodedata
 from datetime import UTC, datetime, timedelta
@@ -17,6 +18,7 @@ from email_agent.model import ModelError
 from email_agent.router import ModelRouter, RoutingError
 from email_agent.trace import RunNotFoundError, prune_runs, read_trace, start_run
 from email_agent.triage import run_triage
+from email_agent.user import Question
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 
@@ -198,6 +200,38 @@ def trace_prune(
         _echo(f'Deleted {len(runs)} {noun}.')
 
 
+def _stdin_is_terminal() -> bool:
+    """Whether stdin is a terminal, so someone may be there to answer. Tests replace it."""
+    return sys.stdin.isatty()
+
+
+class TerminalUser:
+    """The user at the terminal, who answers the agent's questions by typing a line.
+
+    With no terminal (cron, a pipe), no one is there: each question gets no answer, and
+    nothing is printed or read, so the run never waits, and piped text is never taken
+    for an answer.
+    """
+
+    def answer(self, question: Question) -> str | None:
+        """Show the question under its message's sender and subject, then read one line.
+
+        Returns the line with surrounding whitespace removed, or None at end of input.
+        """
+        if not _stdin_is_terminal():
+            return None
+        _echo(f'Question about a message from {question.sender}')
+        _echo(f'Subject: {question.subject or "(no subject)"}')
+        # Indented, so the model's words can't pose as a change or the run ID.
+        _echo(question.text, indent='    ')
+        typer.echo('Your answer: ', nl=False)
+        line = sys.stdin.readline()
+        if not line:  # end of input, such as Ctrl-D
+            typer.echo()
+            return None
+        return line.strip()
+
+
 @app.command()
 def triage(
     config_path: Annotated[
@@ -220,7 +254,7 @@ def triage(
 
     trace = start_run(trace_dir)
     try:
-        run = run_triage(mailbox, ModelRouter({client.destination: client}), trace)
+        run = run_triage(mailbox, ModelRouter({client.destination: client}), trace, TerminalUser())
     except RoutingError as e:  # e.g. real email with only a cloud model
         typer.echo(str(e), err=True)
         raise typer.Exit(code=1) from None
