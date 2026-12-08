@@ -9,12 +9,14 @@ from email_agent.tools.action_tools import (
     StarEmail,
     TrashEmail,
 )
+from email_agent.tools.ask_user import AskUser
 from email_agent.tools.inbox_tools import FetchUnreadEmails, ReadEmail
 from email_agent.tools.tool import MailTool, Tool, ToolError, ToolInput, ToolOutcome
 
 # The mail tools triage offers, in the order the model sees them: the inbox tools, then
 # the triage actions. All are eager until the tool registry (M3). A tool added here is
-# a new power for the agent, so test_triage pins this exact list.
+# a new power for the agent, so test_triage pins this exact list. AskUser isn't here:
+# it needs a user as well as the mailbox, so triage adds it after these.
 MAIL_TOOLS: tuple[type[MailTool], ...] = (
     FetchUnreadEmails,
     ReadEmail,
@@ -43,4 +45,5 @@ __all__ = [
     'ReportSpam',
     'TrashEmail',
     'DraftReply',
+    'AskUser',
 ]

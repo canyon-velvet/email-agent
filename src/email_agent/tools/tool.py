@@ -47,7 +47,7 @@ class ToolInput(BaseModel):
 class ToolError(BaseModel):
     """A failure the model can act on: what went wrong, and what to do next."""
 
-    error: Literal['invalid_arguments', 'not_found', 'unknown_tool']
+    error: Literal['invalid_arguments', 'not_found', 'unknown_tool', 'no_answer']
     message: str
 
 
@@ -107,6 +107,8 @@ class Tool(ABC):
         """Do the tool's work. `args` is already valid: an instance of `input_model`.
 
         Raise MessageNotFoundError for an unknown ID; `call` reports it to the model.
+        Any other expected failure, such as ask_user getting no answer, is returned as
+        a ToolError, which goes back to the model like any output.
         """
         ...
 

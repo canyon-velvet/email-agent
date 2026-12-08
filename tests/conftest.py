@@ -39,13 +39,21 @@ def config_file(contract_mailbox, tmp_path) -> Path:
 
 @pytest.fixture
 def triage(config_file, tmp_path, monkeypatch):
-    """Run `email-agent triage` in-process, with `model` standing in for Claude."""
+    """Run `email-agent triage` in-process, with `model` standing in for Claude.
 
-    def run(model, *args: str):
+    `stdin` is what the user types. Unless `terminal` is set, stdin isn't a terminal, as
+    under cron or a pipe, so no one is there to answer the agent's questions.
+    """
+
+    def run(model, *args: str, terminal: bool = False, stdin: str = ''):
         monkeypatch.setattr('email_agent.cli.make_model_client', lambda config: model)
+        if terminal:
+            monkeypatch.setattr('email_agent.cli._stdin_is_terminal', lambda: True)
         trace_dir = str(tmp_path / 'traces')
         return CliRunner().invoke(
-            app, ['triage', '--config', str(config_file), '--trace-dir', trace_dir, *args]
+            app,
+            ['triage', '--config', str(config_file), '--trace-dir', trace_dir, *args],
+            input=stdin,
         )
 
     return run

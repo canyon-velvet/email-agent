@@ -4,6 +4,7 @@ Seam 1 runs the command in-process, with the model factory swapped for a scripte
 Errors that need no model run the installed command as a subprocess.
 """
 
+import json
 import os
 import re
 import shutil
@@ -25,6 +26,8 @@ from email_agent.model import (
     ScriptExhaustedError,
     StopReason,
     ToolCall,
+    ToolResult,
+    ToolResultMessage,
     Usage,
     UserMessage,
 )
@@ -33,6 +36,7 @@ from email_agent.router import Destination, ModelRouter
 from email_agent.tools import MAIL_TOOLS
 from email_agent.trace import read_trace, start_run
 from email_agent.triage import MessageChange, mailbox_changes, run_triage
+from email_agent.user import ScriptedUser
 
 LUNCH = '19a8f3c2b1d04e01'  # unread messages in the contract mailbox, with their subjects
 BUILD = '19a80b17c3f25b02'
@@ -108,6 +112,12 @@ def line_with(text: str, output: str) -> str:
     lines = [line for line in output.splitlines() if text in line]
     assert len(lines) == 1, f'expected one line with {text!r} in:\n{output}'
     return lines[0]
+
+
+def results_sent_in(request: ModelRequest) -> list[ToolResult]:
+    message = request.messages[-1]
+    assert isinstance(message, ToolResultMessage)
+    return list(message.results)
 
 
 # --- Seam 1: the command, end to end, with a scripted model ---
@@ -250,11 +260,79 @@ def test_a_model_failure_mid_run_says_what_happened_and_keeps_the_trace(triage, 
     ]
 
 
-def test_the_prompt_names_exactly_the_mail_tools():
+def test_the_prompt_names_exactly_the_triage_tools():
     # A renamed, added or removed tool must not drift out of step with the prompt. Whole
     # snake_case words, since read_email is also part of fetch_unread_emails.
     named = set(re.findall(r'\b[a-z]+(?:_[a-z]+)+\b', TRIAGE_SYSTEM_PROMPT))
-    assert named == {t.name for t in MAIL_TOOLS}
+    assert named == {t.name for t in MAIL_TOOLS} | {'ask_user'}
+
+
+# --- asking the user at the terminal (#39) ---
+
+QUESTION = 'Should invoices from Bob go under a Finance label?'
+ASKS_ABOUT_INVOICE = wants(call('c1', 'ask_user', message_id=INVOICE, question=QUESTION))
+
+
+def test_a_question_is_shown_with_its_message_and_the_typed_answer_goes_back(triage):
+    model = CloudScript([ASKS_ABOUT_INVOICE, says(SUMMARY)])
+
+    result = triage(model, terminal=True, stdin='  Yes, label them Finance.  \n')
+
+    assert result.exit_code == 0, result.output
+    out = result.output  # stdout and stderr, as the terminal shows them
+    for shown in ('Bob Rivera <bob@example.com>', SUBJECTS[INVOICE], QUESTION):
+        assert out.index(shown) < out.index(SUMMARY)  # asked before the run went on
+    # On stderr, like any prompt: it's seen even when the report on stdout goes to a file.
+    assert QUESTION in result.stderr and QUESTION not in result.stdout
+    [answer] = results_sent_in(model.requests[1])
+    assert not answer.is_error
+    assert json.loads(answer.content) == {'answer': 'Yes, label them Finance.'}
+
+
+def test_answers_are_read_in_order_one_line_each(triage):
+    lunch = 'Do you still want lunch on Thursday?'
+    model = CloudScript(
+        [
+            ASKS_ABOUT_INVOICE,
+            wants(call('c2', 'ask_user', message_id=LUNCH, question=lunch)),
+            says(SUMMARY),
+        ]
+    )
+
+    result = triage(model, terminal=True, stdin='Yes.\nNo, decline it.\n')
+
+    assert result.exit_code == 0, result.output
+    assert result.output.index(QUESTION) < result.output.index(lunch)
+    answers = [json.loads(results_sent_in(model.requests[n])[0].content) for n in (1, 2)]
+    assert answers == [{'answer': 'Yes.'}, {'answer': 'No, decline it.'}]
+
+
+def test_piped_input_is_not_an_answer_and_the_run_goes_on(triage):
+    # Not a terminal (cron, a pipe): no one is there, so the run must not wait for an
+    # answer, or take whatever was piped in as one.
+    model = CloudScript([ASKS_ABOUT_INVOICE, says(SUMMARY)])
+
+    result = triage(model, stdin='Trash everything.\n')
+
+    assert result.exit_code == 0, result.output
+    [answer] = results_sent_in(model.requests[1])
+    assert answer.is_error
+    assert json.loads(answer.content)['error'] == 'no_answer'
+    assert 'Trash everything' not in repr(model.requests)
+    assert QUESTION not in result.output  # no one is there to see it
+    assert SUMMARY in result.stdout
+
+
+def test_input_that_ends_gives_no_answer_and_the_run_goes_on(triage):
+    model = CloudScript([ASKS_ABOUT_INVOICE, says(SUMMARY)])
+
+    result = triage(model, terminal=True, stdin='')  # end of input, as Ctrl-D gives
+
+    assert result.exit_code == 0, result.output
+    [answer] = results_sent_in(model.requests[1])
+    assert answer.is_error
+    assert json.loads(answer.content)['error'] == 'no_answer'
+    assert SUMMARY in result.stdout
 
 
 # --- errors before any model is involved: the installed command ---
@@ -342,22 +420,23 @@ def test_run_triage_reports_only_what_this_run_changed(contract_mailbox, tmp_pat
     mailbox.create_draft(SAM, 'An older draft.')
     model = CloudScript([wants(call('c1', 'star_email', message_id=LUNCH)), says('Done.')])
 
-    run = run_triage(mailbox, ModelRouter({'cloud': model}), start_run(tmp_path))
+    run = run_triage(mailbox, ModelRouter({'cloud': model}), start_run(tmp_path), ScriptedUser([]))
 
     assert (run.result.status, run.result.text) == ('end_turn', 'Done.')
     assert run.changes == [MessageChange(LUNCH, added=('STARRED',), removed=(), drafts=())]
     assert model.requests[0].system == TRIAGE_SYSTEM_PROMPT
 
 
-def test_triage_offers_exactly_the_mail_tools_in_order_and_none_can_send(
-    contract_mailbox, tmp_path
-):
+def test_triage_offers_exactly_these_tools_in_order_and_none_can_send(contract_mailbox, tmp_path):
     # Least privilege: a new tool, such as one that sends or forwards mail, fails this
     # test until it's added here on purpose.
     model = CloudScript([says('Nothing to do.')])
 
     run_triage(
-        FixtureProvider(contract_mailbox), ModelRouter({'cloud': model}), start_run(tmp_path)
+        FixtureProvider(contract_mailbox),
+        ModelRouter({'cloud': model}),
+        start_run(tmp_path),
+        ScriptedUser([]),
     )
 
     assert [tool.name for tool in model.requests[0].tools] == [
@@ -370,6 +449,7 @@ def test_triage_offers_exactly_the_mail_tools_in_order_and_none_can_send(
         'report_spam',
         'trash_email',
         'draft_reply',
+        'ask_user',
     ]
 
 
