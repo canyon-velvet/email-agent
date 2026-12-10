@@ -28,7 +28,7 @@ uv run email-agent inbox --mailbox tests/fixtures/mailboxes/contract
 
 ## Configure
 
-A run config is a TOML file that picks the mailbox and the model for each role. Copy [`examples/config.toml`](examples/config.toml) and edit the copy. Paths in it are relative to the file itself, so fix `path` if the copy lives in another folder. Unknown keys are errors, so a typo can't be silently ignored.
+A run config is a TOML file that picks the mailbox, the model for each role, and where memory is kept. Copy [`examples/config.toml`](examples/config.toml) and edit the copy. Paths in it are relative to the file itself, so fix `path` if the copy lives in another folder. Unknown keys are errors, so a typo can't be silently ignored.
 
 The Claude API key never goes in the config: it comes only from the `ANTHROPIC_API_KEY` environment variable. Either export it, or keep it in a `.env` file (git ignores it) and load that for each command:
 
@@ -50,6 +50,17 @@ uv run --env-file .env email-agent triage --config examples/config.toml
 It prints the model's summary (one line per message: what it did, and why), then what actually changed (labels added and removed, drafts created), then the run ID. `uv run email-agent trace show <run-id>` shows every step of that run: each request, reply, and tool call with its reason. Drafts are never sent, and the fixture mailbox keeps changes in memory only, so every run starts from the same mail.
 
 When the right action for a message is your choice and the message doesn't make it clear, the agent may stop and ask you one question, shown under the message's sender and subject. Type your answer and press Enter; the trace keeps both. Questions go to stderr, so you still see them when you send the report to a file. With no terminal (under cron, or with piped input) or at the end of input (Ctrl-D), no one can answer: the agent is told so, and told not to ask again in this run.
+
+## Memory
+
+Memory keeps rules between runs, in one SQLite file: `memory.path` in the config. The example config keeps it in `memory_db/`, which git ignores, since memory can hold what your mail says. The file is created on the first write. Add a rule in your own words, and list what memory holds:
+
+```sh
+uv run email-agent memory add "Archive newsletters from Acme once they are read." --config examples/config.toml
+uv run email-agent memory list --config examples/config.toml
+```
+
+`memory add` prints the new rule's ID. `memory list` shows each record's ID, type (`rule` or `fact`), source (`user_direct` for what you typed, `email_derived` for what the agent read in mail), and text. Every change also goes into a change log in the same file: when, the record before and after, why, and by whom. Triage doesn't read memory yet.
 
 ## Trace retention
 
