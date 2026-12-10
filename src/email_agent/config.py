@@ -1,4 +1,4 @@
-"""The run config: one TOML file picks the mailbox and each role's model.
+"""The run config: one TOML file picks the mailbox, each role's model, and the memory.
 
 ```toml
 [mail]
@@ -8,6 +8,9 @@ path = "tests/fixtures/mailboxes/contract"   # relative to this file
 [models.agent]
 provider = "claude"
 model = "claude-haiku-5-5"
+
+[memory]
+path = "memory_db/memory.db"                 # relative to this file
 ```
 
 Unknown keys are errors at every level, so a typo can't be silently ignored. Secrets
@@ -71,7 +74,7 @@ class Roles(_Strict):
 class MemoryConfig(_Strict):
     """The `[memory]` section: where the memory store is."""
 
-    path: Path
+    path: Path  # made absolute by load_config, like mail.path; the file need not exist yet
 
 
 class Config(_Strict):
@@ -101,11 +104,11 @@ def make_model_client(config: LLMConfig) -> 'ClaudeClient':
 def load_config(path: Path) -> Config:
     """Read and check the config file at `path`.
 
-    `mail.path` may start with `~`. A relative one is resolved against the folder
-    `path` is in (for a symlinked config, the link's folder), and the result is
-    absolute, so the config works from any working directory. Raises ConfigError,
-    naming the file: every field problem at once, then the mailbox once the fields
-    are valid.
+    `mail.path` and `memory.path` may start with `~`. A relative one is resolved against
+    the folder `path` is in (for a symlinked config, the link's folder), and the result
+    is absolute, so the config works from any working directory. Raises ConfigError,
+    naming the file: every field problem at once, then the mailbox, then the memory
+    path, once the fields are valid.
     """
     try:
         data = tomllib.loads(path.read_text(encoding='utf-8'))
@@ -143,9 +146,9 @@ def load_config(path: Path) -> Config:
     try:
         memory = (path.parent / config.memory.path.expanduser()).resolve()
         is_folder = memory.is_dir()
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError):  # ~nosuchuser, a symlink loop, a NUL, no access
         raise ConfigError(f'{path}: memory.path: cannot use {memory}') from None
-    if is_folder:
+    if is_folder:  # a blank path is the config's own folder
         raise ConfigError(f'{path}: memory.path: {memory} is a folder, not a file')
     config.memory.path = memory
     return config

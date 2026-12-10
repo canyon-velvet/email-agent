@@ -1,3 +1,12 @@
+"""The memory store: what the agent remembers between runs, and how it came to.
+
+One SQLite file holds two tables. `records` is the current state: one row per rule or
+fact. `changes` is an append-only log with one row per change: when, the record before
+and after, why, and by whom. A record and its change are written in one transaction, so
+neither is ever saved without the other. One local file suits a single-user,
+local-first tool: no server, and the file stays on this machine.
+"""
+
 import json
 import sqlite3
 from contextlib import closing
@@ -11,8 +20,10 @@ from email_agent.mail.mail_provider import DataOrigin
 RecordType = Literal['rule', 'fact']
 Source = Literal['user_direct', 'email_derived']
 
-APPLICATION_ID = 0x454D4147
+# Written into the file's header when the store is made, so a file can be recognised as one.
+APPLICATION_ID = 0x454D4147  # any 32-bit number; these bytes spell 'EMAG'
 
+# Run once, when the file is made. BEGIN...COMMIT makes it all or nothing.
 SCHEMA = f"""
 BEGIN;
 PRAGMA application_id = {APPLICATION_ID};
@@ -39,10 +50,23 @@ CREATE TABLE changes (
 COMMIT;
 """
 
-class NotAMemoryStoreError(Exception): ...
+
+class NotAMemoryStoreError(Exception):
+    """The file is not a memory store: not SQLite, or a SQLite file this store didn't make.
+
+    The message names the file. The file is left as it was.
+    """
+
 
 @dataclass(frozen=True)
 class MemoryRecord:
+    """One rule or fact, as it is now.
+
+    `source` says who it came from: `user_direct` (the user said it) or `email_derived`
+    (the agent read it in mail). `origin` is the data origin of what it was learned from,
+    so the router treats the record like that data. Times are ISO 8601, in UTC.
+    """
+
     id: int
     type: RecordType
     text: str
@@ -50,10 +74,17 @@ class MemoryRecord:
     origin: DataOrigin
     created_at: str
     updated_at: str
-    usage_count: int
+    usage_count: int  # how many times a search has returned it
+
 
 @dataclass(frozen=True)
 class MemoryChange:
+    """One entry in the change log: a record before and after one change.
+
+    `before` is None for an add. `by` is who made the change: a command, such as
+    'memory add', or a run ID.
+    """
+
     at: str
     record_id: int
     action: Literal['add']
@@ -62,19 +93,26 @@ class MemoryChange:
     why: str
     by: str
 
+
 class MemoryStore:
+    """The memory in one SQLite file.
+
+    A missing file is an empty memory: reading it creates nothing, and the first write
+    creates the file and its folder. Every call opens the file, checks it is a memory
+    store, and closes it again, so no connection is left open between calls.
+    """
+
     def __init__(self, path: Path) -> None:
         self._path = path
 
-    def add(self,
-            *,
-            type: RecordType,
-            text: str,
-            source: Source,
-            origin: DataOrigin,
-            why: str,
-            by: str
+    def add(
+        self, *, type: RecordType, text: str, source: Source, origin: DataOrigin, why: str, by: str
     ) -> MemoryRecord:
+        """Store a new record, log the change, and return the record.
+
+        It starts with a usage count of 0. Raises ValueError if `text` is blank, and
+        NotAMemoryStoreError if the file is something else; neither writes anything.
+        """
         if not text.strip():
             raise ValueError('a memory record needs text')
         is_new = not self._path.exists()
@@ -102,14 +140,15 @@ class MemoryStore:
         return record
 
     def records(self) -> list[MemoryRecord]:
+        """Every record, in the order they were added."""
         rows = self._read(
             'SELECT id, type, text, source, origin, created_at, updated_at, usage_count'
             ' FROM records ORDER BY id'
         )
         return [MemoryRecord(*row) for row in rows]
 
-    
     def changes(self) -> list[MemoryChange]:
+        """The change log, in the order the changes happened."""
         rows = self._read(
             'SELECT at, record_id, action, before, after, why, by FROM changes ORDER BY id'
         )
@@ -119,20 +158,23 @@ class MemoryStore:
         ]
 
     def _read(self, sql: str) -> list[Any]:
-        if not self._path.exists():
+        """The rows `sql` selects, or none if there is no file yet."""
+        if not self._path.exists():  # connect() would create it
             return []
         with closing(sqlite3.connect(self._path)) as db:
             self._check(db)
             return db.execute(sql).fetchall()
 
-
     def _check(self, db: sqlite3.Connection) -> None:
+        """Raise NotAMemoryStoreError unless `db` is a file this store made."""
         try:
             (application_id,) = db.execute('PRAGMA application_id').fetchone()
-        except sqlite3.DatabaseError:
+        except sqlite3.DatabaseError:  # not SQLite at all: 'file is not a database'
             application_id = None
         if application_id != APPLICATION_ID:
             raise NotAMemoryStoreError(f'{self._path} is not a memory store')
 
+
 def _from_json(text: str | None) -> MemoryRecord | None:
+    """A record from the change log's JSON copy; None stays None."""
     return None if text is None else MemoryRecord(**json.loads(text))

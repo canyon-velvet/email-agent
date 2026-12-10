@@ -292,6 +292,11 @@ VALID_MEMORY = "[memory]\npath = 'memory/memory.db'\n"
             ['memory.path'],
             id='blank-memory-path',
         ),
+        pytest.param(
+            VALID_MAIL + VALID_AGENT + VALID_MEMORY.replace('memory/', '~nosuchuser-xyz/'),
+            ['memory.path', 'nosuchuser-xyz'],
+            id='unknown-home-memory',
+        ),
     ],
 )
 def test_a_bad_config_names_the_file_and_each_bad_field(contract_mailbox, tmp_path, text, expected):
