@@ -1,6 +1,6 @@
 # An example run config: the fixture mailbox and Claude. Copy it, then edit the copy.
 #
-# Paths are relative to this file, so fix `path` if your copy lives in another folder.
+# Paths are relative to this file, so fix both `path`s if your copy lives in another folder.
 # The API key never goes here: set ANTHROPIC_API_KEY in the environment instead (see
 # the README).
 

@@ -28,7 +28,7 @@ uv run email-agent inbox --mailbox tests/fixtures/mailboxes/contract
 
 ## Configure
 
-A run config is a TOML file that picks the mailbox, the model for each role, and where memory is kept. Copy [`examples/config.toml`](examples/config.toml) and edit the copy. Paths in it are relative to the file itself, so fix `path` if the copy lives in another folder. Unknown keys are errors, so a typo can't be silently ignored.
+A run config is a TOML file that picks the mailbox, the model for each role, and where memory is kept. Copy [`examples/config.toml`](examples/config.toml) and edit the copy. Paths in it are relative to the file itself, so fix `mail.path` and `memory.path` if the copy lives in another folder. A wrong `mail.path` is an error, but a wrong `memory.path` just starts a new, empty memory there. Unknown keys are errors, so a typo can't be silently ignored.
 
 The Claude API key never goes in the config: it comes only from the `ANTHROPIC_API_KEY` environment variable. Either export it, or keep it in a `.env` file (git ignores it) and load that for each command:
 

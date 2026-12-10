@@ -98,6 +98,17 @@ def test_records_last_between_stores_in_the_order_they_were_added(tmp_path):
     assert MemoryStore(path).records() == [rule, fact]
     assert rule.id != fact.id
     assert (fact.type, fact.source, fact.origin) == ('fact', 'email_derived', 'synthetic')
+    assert [change.by for change in MemoryStore(path).changes()] == ['memory add', RUN_ID]
+
+
+def test_an_empty_file_is_an_empty_memory_that_the_next_write_sets_up(tmp_path):
+    # SQLite makes the file before the schema, so a first write that fails leaves 0 bytes.
+    path = tmp_path / 'memory.db'
+    path.touch()
+
+    assert MemoryStore(path).records() == []
+    record = add_rule(MemoryStore(path))
+    assert MemoryStore(path).records() == [record]
 
 
 def test_every_change_is_logged_with_when_what_why_and_by_whom(tmp_path):
@@ -121,11 +132,11 @@ def test_changes_are_listed_in_the_order_they_happened(tmp_path):
 
 @pytest.mark.parametrize('text', ['', '   \n'])
 def test_a_record_needs_text(text, tmp_path):
-    store = MemoryStore(tmp_path / 'memory.db')
+    path = tmp_path / 'memory.db'
 
     with pytest.raises(ValueError):
-        add_rule(store, text)
-    assert store.records() == [] and store.changes() == []
+        add_rule(MemoryStore(path), text)
+    assert not path.exists()
 
 
 @pytest.mark.parametrize('use', ['read', 'write'])
@@ -184,15 +195,22 @@ def test_memory_add_stores_your_rule_and_prints_its_id(config_file):
 
 def test_memory_list_shows_each_records_id_type_source_and_text(config_file):
     memory(config_file, 'add', RULE)
-    memory(config_file, 'add', 'Star mail from my manager.')
-    rule, manager = store_of(config_file).records()
+    store_of(config_file).add(
+        type='fact',
+        text='Priya leads the Atlas project.',
+        source='email_derived',
+        origin='synthetic',
+        why='Read in a message from Priya.',
+        by=RUN_ID,
+    )
+    rule, fact = store_of(config_file).records()
 
     result = memory(config_file, 'list')
 
     assert result.exit_code == 0, result.output
     assert result.stdout.splitlines() == [
         f'{rule.id}  rule  user_direct  {RULE}',
-        f'{manager.id}  rule  user_direct  Star mail from my manager.',
+        f'{fact.id}  fact  email_derived  Priya leads the Atlas project.',
     ]
 
 
@@ -208,8 +226,7 @@ def test_an_empty_memory_lists_nothing_and_creates_no_file(config_file):
 def test_a_blank_rule_is_refused(text, config_file):
     result = memory(config_file, 'add', text)
 
-    assert result.exit_code != 0
-    assert isinstance(result.exception, SystemExit)  # reported, not a crash
+    assert result.exit_code == 2  # a usage error
     assert store_of(config_file).records() == []
 
 

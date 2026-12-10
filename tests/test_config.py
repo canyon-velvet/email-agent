@@ -314,7 +314,7 @@ def test_every_problem_is_reported_at_once(contract_mailbox, tmp_path):
     text = config_text(contract_mailbox).replace(
         "provider = 'claude'", "provider = 'claude'\ntemperature = 0"
     )
-    text = text.replace("path = '", "pathh = '")
+    text = text.replace(f"path = '{contract_mailbox}'", f"pathh = '{contract_mailbox}'")
 
     problems = str(config_error(write(tmp_path, text)))
 

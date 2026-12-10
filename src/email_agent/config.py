@@ -37,8 +37,8 @@ class ConfigError(Exception):
     """The config file can't be read, isn't valid TOML, or has bad settings.
 
     The message starts with the file's path and names each bad field. It repeats no
-    setting's value except the mailbox path it couldn't find, so a key pasted into the
-    file doesn't end up in a traceback.
+    setting's value except a mailbox or memory path it can't use, so a key pasted into
+    the file doesn't end up in a traceback.
     """
 
 

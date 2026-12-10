@@ -97,8 +97,8 @@ class MemoryChange:
 class MemoryStore:
     """The memory in one SQLite file.
 
-    A missing file is an empty memory: reading it creates nothing, and the first write
-    creates the file and its folder. Every call opens the file, checks it is a memory
+    A missing or empty file is an empty memory: reading it creates nothing, and the first
+    write creates the file and its folder. Every call opens the file, checks it is a memory
     store, and closes it again, so no connection is left open between calls.
     """
 
@@ -115,7 +115,7 @@ class MemoryStore:
         """
         if not text.strip():
             raise ValueError('a memory record needs text')
-        is_new = not self._path.exists()
+        is_new = not self._is_made()
         if is_new:
             self._path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self._path)) as db:
@@ -158,18 +158,30 @@ class MemoryStore:
         ]
 
     def _read(self, sql: str) -> list[Any]:
-        """The rows `sql` selects, or none if there is no file yet."""
-        if not self._path.exists():  # connect() would create it
+        """The rows `sql` selects, or none if the store isn't made yet."""
+        if not self._is_made():  # connect() would create the file
             return []
         with closing(sqlite3.connect(self._path)) as db:
             self._check(db)
             return db.execute(sql).fetchall()
 
+    def _is_made(self) -> bool:
+        """Whether the file exists and holds something.
+
+        connect() creates the file before the schema is written, so a first write that
+        failed leaves 0 bytes. SQLite reads that as an empty database, so it is no store.
+        """
+        return self._path.exists() and self._path.stat().st_size > 0
+
     def _check(self, db: sqlite3.Connection) -> None:
         """Raise NotAMemoryStoreError unless `db` is a file this store made."""
         try:
             (application_id,) = db.execute('PRAGMA application_id').fetchone()
-        except sqlite3.DatabaseError:  # not SQLite at all: 'file is not a database'
+        except sqlite3.DatabaseError as e:
+            # Only 'file is not a database' means not ours. A locked, unreadable, or
+            # damaged store raises as it is, so it's never called something else.
+            if e.sqlite_errorcode != sqlite3.SQLITE_NOTADB:
+                raise
             application_id = None
         if application_id != APPLICATION_ID:
             raise NotAMemoryStoreError(f'{self._path} is not a memory store')
