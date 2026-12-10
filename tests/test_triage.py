@@ -16,7 +16,9 @@ from pathlib import Path
 from typer.testing import CliRunner
 
 from email_agent.cli import app
+from email_agent.config import load_config
 from email_agent.mail import Draft, FixtureProvider
+from email_agent.memory import MemoryStore
 from email_agent.model import (
     AssistantMessage,
     ModelRateLimitError,
@@ -264,7 +266,7 @@ def test_the_prompt_names_exactly_the_triage_tools():
     # A renamed, added or removed tool must not drift out of step with the prompt. Whole
     # snake_case words, since read_email is also part of fetch_unread_emails.
     named = set(re.findall(r'\b[a-z]+(?:_[a-z]+)+\b', TRIAGE_SYSTEM_PROMPT))
-    assert named == {t.name for t in MAIL_TOOLS} | {'ask_user'}
+    assert named == {t.name for t in MAIL_TOOLS} | {'search_memory', 'ask_user'}
 
 
 # --- asking the user at the terminal (#39) ---
@@ -411,6 +413,42 @@ def test_the_cli_starts_without_loading_the_sdk():
     assert (result.returncode, result.stdout.strip()) == (0, 'False'), result.stderr
 
 
+# --- searching memory (#41) ---
+
+
+def test_triage_searches_the_configured_memory_up_to_its_limit(triage, config_file):
+    config_file.write_text(config_file.read_text() + 'search_limit = 1\n', encoding='utf-8')
+    memory = MemoryStore(load_config(config_file).memory.path)
+    for text in ('Archive newsletters from Acme.', 'Star mail from Acme support.'):
+        memory.add(
+            type='rule', text=text, source='user_direct', origin='public', why='.', by='test'
+        )
+    model = CloudScript([wants(call('c1', 'search_memory', query='Acme')), says('Done.')])
+
+    result = triage(model)
+
+    assert result.exit_code == 0, result.output
+    [sent] = results_sent_in(model.requests[1])
+    [record] = json.loads(sent.content)['records']
+    assert 'Acme' in record['text']
+
+
+def test_a_memory_that_isnt_a_store_stops_triage_before_any_request(triage, config_file, tmp_path):
+    path = load_config(config_file).memory.path
+    path.parent.mkdir(parents=True)
+    path.write_text('Just some notes, not a database.\n')
+    model = CloudScript(TRIAGE_SCRIPT)
+
+    result = triage(model)
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # reported, not a crash
+    assert str(path) in result.stderr
+    assert model.requests == []
+    assert not (tmp_path / 'traces').exists()  # no run was started
+    assert path.read_text() == 'Just some notes, not a database.\n'
+
+
 # --- the pieces #16's eval will reuse ---
 
 
@@ -420,7 +458,11 @@ def test_run_triage_reports_only_what_this_run_changed(contract_mailbox, tmp_pat
     mailbox.create_draft(SAM, 'An older draft.')
     model = CloudScript([wants(call('c1', 'star_email', message_id=LUNCH)), says('Done.')])
 
-    run = run_triage(mailbox, ModelRouter({'cloud': model}), start_run(tmp_path), ScriptedUser([]))
+    memory = MemoryStore(tmp_path / 'memory.db')
+    trace = start_run(tmp_path)
+    run = run_triage(
+        mailbox, ModelRouter({'cloud': model}), trace, ScriptedUser([]), memory, search_limit=5
+    )
 
     assert (run.result.status, run.result.text) == ('end_turn', 'Done.')
     assert run.changes == [MessageChange(LUNCH, added=('STARRED',), removed=(), drafts=())]
@@ -437,6 +479,8 @@ def test_triage_offers_exactly_these_tools_in_order_and_none_can_send(contract_m
         ModelRouter({'cloud': model}),
         start_run(tmp_path),
         ScriptedUser([]),
+        MemoryStore(tmp_path / 'memory.db'),
+        search_limit=5,
     )
 
     assert [tool.name for tool in model.requests[0].tools] == [
@@ -449,6 +493,7 @@ def test_triage_offers_exactly_these_tools_in_order_and_none_can_send(contract_m
         'report_spam',
         'trash_email',
         'draft_reply',
+        'search_memory',
         'ask_user',
     ]
 

@@ -14,3 +14,4 @@ model = "claude-haiku-5-5"
 
 [memory]                                        # rules and facts kept between runs
 path = "../memory_db/memory.db"                 # git-ignored: memory can hold what mail says
+search_limit = 5                                # the most records one search_memory returns
