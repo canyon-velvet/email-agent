@@ -68,11 +68,18 @@ class Roles(_Strict):
     agent: LLMConfig  # runs the triage loop
 
 
+class MemoryConfig(_Strict):
+    """The `[memory]` section: where the memory store is."""
+
+    path: Path
+
+
 class Config(_Strict):
     """A whole run config, as `load_config` returns it."""
 
     mail: MailConfig
     models: Roles
+    memory: MemoryConfig
 
 
 def open_mailbox(config: MailConfig) -> MailProvider:
@@ -131,4 +138,14 @@ def load_config(path: Path) -> Config:
     if not found:
         raise ConfigError(f'{path}: mail.path: no fixture mailbox (messages.json) at {mailbox}')
     config.mail.path = mailbox
+
+    memory = path.parent / config.memory.path
+    try:
+        memory = (path.parent / config.memory.path.expanduser()).resolve()
+        is_folder = memory.is_dir()
+    except (OSError, RuntimeError, ValueError):
+        raise ConfigError(f'{path}: memory.path: cannot use {memory}') from None
+    if is_folder:
+        raise ConfigError(f'{path}: memory.path: {memory} is a folder, not a file')
+    config.memory.path = memory
     return config
