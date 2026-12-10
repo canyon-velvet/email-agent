@@ -1,4 +1,4 @@
-"""The run config: one TOML file picks the mailbox and each role's model.
+"""The run config: one TOML file picks the mailbox, each role's model, and the memory.
 
 ```toml
 [mail]
@@ -8,6 +8,9 @@ path = "tests/fixtures/mailboxes/contract"   # relative to this file
 [models.agent]
 provider = "claude"
 model = "claude-haiku-5-5"
+
+[memory]
+path = "memory_db/memory.db"                 # relative to this file
 ```
 
 Unknown keys are errors at every level, so a typo can't be silently ignored. Secrets
@@ -34,8 +37,8 @@ class ConfigError(Exception):
     """The config file can't be read, isn't valid TOML, or has bad settings.
 
     The message starts with the file's path and names each bad field. It repeats no
-    setting's value except the mailbox path it couldn't find, so a key pasted into the
-    file doesn't end up in a traceback.
+    setting's value except a mailbox or memory path it can't use, so a key pasted into
+    the file doesn't end up in a traceback.
     """
 
 
@@ -68,11 +71,18 @@ class Roles(_Strict):
     agent: LLMConfig  # runs the triage loop
 
 
+class MemoryConfig(_Strict):
+    """The `[memory]` section: where the memory store is."""
+
+    path: Path  # made absolute by load_config, like mail.path; the file need not exist yet
+
+
 class Config(_Strict):
     """A whole run config, as `load_config` returns it."""
 
     mail: MailConfig
     models: Roles
+    memory: MemoryConfig
 
 
 def open_mailbox(config: MailConfig) -> MailProvider:
@@ -94,11 +104,11 @@ def make_model_client(config: LLMConfig) -> 'ClaudeClient':
 def load_config(path: Path) -> Config:
     """Read and check the config file at `path`.
 
-    `mail.path` may start with `~`. A relative one is resolved against the folder
-    `path` is in (for a symlinked config, the link's folder), and the result is
-    absolute, so the config works from any working directory. Raises ConfigError,
-    naming the file: every field problem at once, then the mailbox once the fields
-    are valid.
+    `mail.path` and `memory.path` may start with `~`. A relative one is resolved against
+    the folder `path` is in (for a symlinked config, the link's folder), and the result
+    is absolute, so the config works from any working directory. Raises ConfigError,
+    naming the file: every field problem at once, then the mailbox, then the memory
+    path, once the fields are valid.
     """
     try:
         data = tomllib.loads(path.read_text(encoding='utf-8'))
@@ -131,4 +141,14 @@ def load_config(path: Path) -> Config:
     if not found:
         raise ConfigError(f'{path}: mail.path: no fixture mailbox (messages.json) at {mailbox}')
     config.mail.path = mailbox
+
+    memory = path.parent / config.memory.path
+    try:
+        memory = (path.parent / config.memory.path.expanduser()).resolve()
+        is_folder = memory.is_dir()
+    except (OSError, RuntimeError, ValueError):  # ~nosuchuser, a symlink loop, a NUL, no access
+        raise ConfigError(f'{path}: memory.path: cannot use {memory}') from None
+    if is_folder:  # a blank path is the config's own folder
+        raise ConfigError(f'{path}: memory.path: {memory} is a folder, not a file')
+    config.memory.path = memory
     return config

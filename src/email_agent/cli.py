@@ -14,6 +14,7 @@ import typer
 
 from email_agent.config import ConfigError, load_config, make_model_client, open_mailbox
 from email_agent.mail import FixtureProvider, MailProvider, MessageNotFoundError
+from email_agent.memory import MemoryStore, NotAMemoryStoreError
 from email_agent.model import ModelError
 from email_agent.router import ModelRouter, RoutingError
 from email_agent.trace import RunNotFoundError, prune_runs, read_trace, start_run
@@ -199,6 +200,70 @@ def trace_prune(
         _echo(f'Would delete {len(runs)} {noun}.')
     else:
         _echo(f'Deleted {len(runs)} {noun}.')
+
+
+memory_app = typer.Typer(no_args_is_help=True, help="Add to or list the agent's memory.")
+app.add_typer(memory_app, name='memory')
+
+
+def _open_memory(config_path: Path) -> MemoryStore:
+    """Open the memory store the run config names, or exit with the config's error."""
+    try:
+        return MemoryStore(load_config(config_path).memory.path)
+    except ConfigError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(code=1) from None
+
+
+@memory_app.command('add')
+def memory_add(
+    text: Annotated[str, typer.Argument(help='The rule, in your own words.')],
+    config_path: Annotated[
+        Path,
+        typer.Option('--config', help='The run config: where memory is kept.'),
+    ],
+) -> None:
+    """Add a rule for the agent to follow, and print its ID."""
+    if not text.strip():
+        raise typer.BadParameter('a rule needs some text.', param_hint="'TEXT'")
+    store = _open_memory(config_path)
+    try:
+        record = store.add(
+            type='rule',
+            text=text.strip(),
+            source='user_direct',
+            origin='public',  # typed by you, from no mailbox: it never restricts routing
+            why='Added with memory add.',
+            by='memory add',
+        )
+    except NotAMemoryStoreError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(code=1) from None
+    _echo(f'Added rule {record.id}.')
+
+
+@memory_app.command('list')
+def memory_list(
+    config_path: Annotated[
+        Path,
+        typer.Option('--config', help='The run config: where memory is kept.'),
+    ],
+) -> None:
+    """List every record, oldest first: its ID, type, source, then its text."""
+    store = _open_memory(config_path)
+    try:
+        records = store.records()
+    except NotAMemoryStoreError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(code=1) from None
+    if not records:
+        _echo('No records.')
+    for record in records:
+        first, _, rest = record.text.partition('\n')
+        _echo(f'{record.id}  {record.type}  {record.source}  {first}')
+        if rest:
+            # Indented, so a record's text can't pose as another record.
+            _echo(rest, indent='    ')
 
 
 def _stdin_is_terminal() -> bool:

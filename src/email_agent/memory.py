@@ -1,0 +1,192 @@
+"""The memory store: what the agent remembers between runs, and how it came to.
+
+One SQLite file holds two tables. `records` is the current state: one row per rule or
+fact. `changes` is an append-only log with one row per change: when, the record before
+and after, why, and by whom. A record and its change are written in one transaction, so
+neither is ever saved without the other. One local file suits a single-user,
+local-first tool: no server, and the file stays on this machine.
+"""
+
+import json
+import sqlite3
+from contextlib import closing
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from email_agent.mail.mail_provider import DataOrigin
+
+RecordType = Literal['rule', 'fact']
+Source = Literal['user_direct', 'email_derived']
+
+# Written into the file's header when the store is made, so a file can be recognised as one.
+APPLICATION_ID = 0x454D4147  # any 32-bit number; these bytes spell 'EMAG'
+
+# Run once, when the file is made. BEGIN...COMMIT makes it all or nothing.
+SCHEMA = f"""
+BEGIN;
+PRAGMA application_id = {APPLICATION_ID};
+CREATE TABLE records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,  -- AUTOINCREMENT: a deleted record's ID is never reused
+    type TEXT NOT NULL,
+    text TEXT NOT NULL,
+    source TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    usage_count INTEGER NOT NULL
+);
+CREATE TABLE changes (
+    id INTEGER PRIMARY KEY,
+    at TEXT NOT NULL,
+    record_id INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    before TEXT,  -- the record as JSON, or NULL
+    after TEXT,
+    why TEXT NOT NULL,
+    by TEXT NOT NULL
+);
+COMMIT;
+"""
+
+
+class NotAMemoryStoreError(Exception):
+    """The file is not a memory store: not SQLite, or a SQLite file this store didn't make.
+
+    The message names the file. The file is left as it was.
+    """
+
+
+@dataclass(frozen=True)
+class MemoryRecord:
+    """One rule or fact, as it is now.
+
+    `source` says who it came from: `user_direct` (the user said it) or `email_derived`
+    (the agent read it in mail). `origin` is the data origin of what it was learned from,
+    so the router treats the record like that data. Times are ISO 8601, in UTC.
+    """
+
+    id: int
+    type: RecordType
+    text: str
+    source: Source
+    origin: DataOrigin
+    created_at: str
+    updated_at: str
+    usage_count: int  # how many times a search has returned it
+
+
+@dataclass(frozen=True)
+class MemoryChange:
+    """One entry in the change log: a record before and after one change.
+
+    `before` is None for an add. `by` is who made the change: a command, such as
+    'memory add', or a run ID.
+    """
+
+    at: str
+    record_id: int
+    action: Literal['add']
+    before: MemoryRecord | None
+    after: MemoryRecord | None
+    why: str
+    by: str
+
+
+class MemoryStore:
+    """The memory in one SQLite file.
+
+    A missing or empty file is an empty memory: reading it creates nothing, and the first
+    write creates the file and its folder. Every call opens the file, checks it is a memory
+    store, and closes it again, so no connection is left open between calls.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    def add(
+        self, *, type: RecordType, text: str, source: Source, origin: DataOrigin, why: str, by: str
+    ) -> MemoryRecord:
+        """Store a new record, log the change, and return the record.
+
+        It starts with a usage count of 0. Raises ValueError if `text` is blank, and
+        NotAMemoryStoreError if the file is something else; neither writes anything.
+        """
+        if not text.strip():
+            raise ValueError('a memory record needs text')
+        is_new = not self._is_made()
+        if is_new:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self._path)) as db:
+            if is_new:
+                db.executescript(SCHEMA)
+            self._check(db)
+            now = datetime.now(UTC).isoformat()
+            with db:  # one transaction: the record and its change are saved together, or neither
+                cursor = db.execute(
+                    'INSERT INTO records'
+                    ' (type, text, source, origin, created_at, updated_at, usage_count)'
+                    ' VALUES (?, ?, ?, ?, ?, ?, 0)',
+                    (type, text, source, origin, now, now),
+                )
+                assert cursor.lastrowid is not None  # set by every INSERT
+                record = MemoryRecord(cursor.lastrowid, type, text, source, origin, now, now, 0)
+                db.execute(
+                    'INSERT INTO changes (at, record_id, action, before, after, why, by)'
+                    ' VALUES (?, ?, ?, NULL, ?, ?, ?)',
+                    (now, record.id, 'add', json.dumps(asdict(record)), why, by),
+                )
+        return record
+
+    def records(self) -> list[MemoryRecord]:
+        """Every record, in the order they were added."""
+        rows = self._read(
+            'SELECT id, type, text, source, origin, created_at, updated_at, usage_count'
+            ' FROM records ORDER BY id'
+        )
+        return [MemoryRecord(*row) for row in rows]
+
+    def changes(self) -> list[MemoryChange]:
+        """The change log, in the order the changes happened."""
+        rows = self._read(
+            'SELECT at, record_id, action, before, after, why, by FROM changes ORDER BY id'
+        )
+        return [
+            MemoryChange(at, record_id, action, _from_json(before), _from_json(after), why, by)
+            for at, record_id, action, before, after, why, by in rows
+        ]
+
+    def _read(self, sql: str) -> list[Any]:
+        """The rows `sql` selects, or none if the store isn't made yet."""
+        if not self._is_made():  # connect() would create the file
+            return []
+        with closing(sqlite3.connect(self._path)) as db:
+            self._check(db)
+            return db.execute(sql).fetchall()
+
+    def _is_made(self) -> bool:
+        """Whether the file exists and holds something.
+
+        connect() creates the file before the schema is written, so a first write that
+        failed leaves 0 bytes. SQLite reads that as an empty database, so it is no store.
+        """
+        return self._path.exists() and self._path.stat().st_size > 0
+
+    def _check(self, db: sqlite3.Connection) -> None:
+        """Raise NotAMemoryStoreError unless `db` is a file this store made."""
+        try:
+            (application_id,) = db.execute('PRAGMA application_id').fetchone()
+        except sqlite3.DatabaseError as e:
+            # Only 'file is not a database' means not ours. A locked, unreadable, or
+            # damaged store raises as it is, so it's never called something else.
+            if e.sqlite_errorcode != sqlite3.SQLITE_NOTADB:
+                raise
+            application_id = None
+        if application_id != APPLICATION_ID:
+            raise NotAMemoryStoreError(f'{self._path} is not a memory store')
+
+
+def _from_json(text: str | None) -> MemoryRecord | None:
+    """A record from the change log's JSON copy; None stays None."""
+    return None if text is None else MemoryRecord(**json.loads(text))
