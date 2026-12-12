@@ -1,8 +1,8 @@
 # email-agent
 
-An email agent built on a home-built harness: agent loop, tools, hooks, memory, context engineering, and evals. No agent framework.
+An email agent on a home-built harness from scratch: agent loop, tools, context management, memory, privacy routing (real email stays on a local model), and evals.
 
-> **Status:** early. Milestone 0 (foundations) is in progress. The design spec is [issue #3](https://github.com/canyon-velvet/email-agent/issues/3).
+> **Status:** in progress. Milestones 0 (foundations) and 1 (agent core and baseline triage) are done, apart from the eval runner ([#16](https://github.com/canyon-velvet/email-agent/issues/16), [#17](https://github.com/canyon-velvet/email-agent/issues/17)). Milestone 2 (asking the user, and memory) is underway. The design spec, with every milestone, is [issue #3](https://github.com/canyon-velvet/email-agent/issues/3).
 
 ## Requirements
 
