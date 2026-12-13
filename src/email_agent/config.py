@@ -11,6 +11,7 @@ model = "claude-haiku-5-5"
 
 [memory]
 path = "memory_db/memory.db"                 # relative to this file
+search_limit = 5                             # optional; 5 if left out
 ```
 
 Unknown keys are errors at every level, so a typo can't be silently ignored. Secrets
@@ -72,10 +73,10 @@ class Roles(_Strict):
 
 
 class MemoryConfig(_Strict):
-    """The `[memory]` section: where the memory store is."""
+    """The `[memory]` section: where the memory store is, and how much one search returns."""
 
     path: Path  # made absolute by load_config, like mail.path; the file need not exist yet
-    search_limit: int = Field(default=5, ge=1)
+    search_limit: int = Field(default=5, ge=1)  # the most records one search_memory returns
 
 
 class Config(_Strict):

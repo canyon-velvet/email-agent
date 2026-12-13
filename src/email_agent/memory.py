@@ -8,13 +8,13 @@ local-first tool: no server, and the file stays on this machine.
 """
 
 import json
+import re
 import sqlite3
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
-import re
 
 from email_agent.mail.mail_provider import DataOrigin
 
@@ -188,6 +188,16 @@ class MemoryStore:
             raise NotAMemoryStoreError(f'{self._path} is not a memory store')
 
     def search(self, query: str, limit: int) -> list[MemoryRecord]:
+        """The records that match any word of `query`, best match first, at most `limit`.
+
+        Matching ignores case and word endings ("newsletter" finds "newsletters"), and
+        ranks by BM25: records that match more of the words, and rarer ones, come first.
+        Every word is searched as a plain word, so quotes and search operators in the
+        query can't break it. Each record returned has its usage count raised, and comes
+        back with the new count. Raising it is not a change to what memory says, so it
+        isn't logged and leaves `updated_at` alone. A query with no words, or a store not
+        made yet, gives no records; a file that isn't a store raises NotAMemoryStoreError.
+        """
         words = re.findall(r'\w+', query)
         if not words:
             return []
@@ -196,6 +206,8 @@ class MemoryStore:
         match = ' OR '.join(f'"{word}"' for word in words)
         with closing(sqlite3.connect(self._path)) as db:
             self._check(db)
+            # A full-text index built for this search only: a temp table lives as long as
+            # the connection, so there is no index on disk to migrate or keep in sync.
             db.execute(
                 "CREATE VIRTUAL TABLE temp.found USING fts5(text, tokenize='porter unicode61');"
             )
@@ -214,9 +226,6 @@ class MemoryStore:
                 )
         by_id = {record.id: record for record in self.records()}
         return [by_id[i] for i in ids]
-
-            
-
 
 
 def _from_json(text: str | None) -> MemoryRecord | None:
