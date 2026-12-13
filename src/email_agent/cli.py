@@ -331,10 +331,10 @@ def triage(
             memory,
             search_limit=config.memory.search_limit,
         )
-    except RoutingError as e:  # e.g. real email with only a cloud model
-        typer.echo(str(e), err=True)
-        raise typer.Exit(code=1) from None
-    except ModelError as e:  # failed mid-run: the trace shows how far it got
+    except (RoutingError, ModelError) as e:
+        # Either can stop a run part-way, so the run ID leads to how far it got. Routing
+        # refuses data from real email, in the mailbox or found in memory, with only a
+        # cloud model.
         typer.echo(str(e), err=True)
         typer.echo(f'Run ID: {trace.run_id}', err=True)
         raise typer.Exit(code=1) from None

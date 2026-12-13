@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 from email_agent.mail.mail_provider import DataOrigin
 from email_agent.memory import MemoryStore, RecordType, Source
 from email_agent.router import SENSITIVITY
-from email_agent.tools.tool import Tool, ToolInput
+from email_agent.tools.tool import Tool, ToolError, ToolInput
 
 
 class SearchMemoryInput(ToolInput):
@@ -45,7 +45,8 @@ class SearchMemory(Tool):
         'Search memory for what the user has told you before: rules for handling kinds of '
         'mail, and facts learned from email. Returns the best matches first, up to a limit, '
         'each with its ID, type (rule or fact), source (user_direct: the user said it; '
-        'email_derived: read in mail) and text. No records means memory has nothing on it.'
+        'email_derived: read in mail) and text. Search matches words, not meanings, so no '
+        'records means no record uses those words.'
     )
     input_model = SearchMemoryInput
 
@@ -63,7 +64,9 @@ class SearchMemory(Tool):
         )
 
     def origin_of(self, output: BaseModel) -> DataOrigin:
-        if not isinstance(output, SearchResult) or not output.records:
-            return 'public'  # an error, or no records: nothing from memory
+        if isinstance(output, ToolError):
+            return 'public'  # bad arguments: nothing from memory
+        if not isinstance(output, SearchResult):  # no default: it could hide real email
+            raise TypeError(f'search_memory returned a {type(output).__name__}')
         origins: list[DataOrigin] = [record.origin for record in output.records]
-        return max(origins, key=SENSITIVITY.index)
+        return max(origins, key=SENSITIVITY.index) if origins else 'public'

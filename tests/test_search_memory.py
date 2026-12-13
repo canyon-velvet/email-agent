@@ -7,6 +7,7 @@ that request goes.
 
 import json
 import sqlite3
+import threading
 from pathlib import Path
 
 import pytest
@@ -152,6 +153,22 @@ def test_a_search_changes_nothing_else(memory):
     assert memory.changes() == changes
     after = memory.records()
     assert [(r.text, r.updated_at) for r in after] == [(r.text, r.updated_at) for r in records]
+
+
+def test_a_search_waits_for_another_writer_instead_of_failing(memory, tmp_path):
+    # Another run's add(), say. SQLite waits up to 5 seconds for a lock, as add() does.
+    writer = sqlite3.connect(tmp_path / 'memory.db', check_same_thread=False)
+    writer.execute('BEGIN IMMEDIATE')  # holds the write lock
+    release = threading.Timer(0.2, writer.commit)
+    release.start()
+    try:
+        found = memory.search('Acme newsletters', limit=1)
+    finally:
+        release.join()
+        writer.close()
+
+    assert texts(found) == [ACME]
+    assert found[0].usage_count == 1
 
 
 def test_searching_a_missing_file_finds_nothing_and_creates_nothing(tmp_path):

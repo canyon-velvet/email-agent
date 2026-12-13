@@ -433,6 +433,30 @@ def test_triage_searches_the_configured_memory_up_to_its_limit(triage, config_fi
     assert 'Acme' in record['text']
 
 
+def test_a_record_from_real_email_stops_a_cloud_only_run_at_the_search(
+    triage, config_file, tmp_path
+):
+    memory = MemoryStore(load_config(config_file).memory.path)
+    memory.add(
+        type='fact',
+        text='The Atlas project is confidential.',
+        source='email_derived',
+        origin='email_content',
+        why='.',
+        by='test',
+    )
+    model = CloudScript([wants(call('c1', 'search_memory', query='Atlas')), says('Done.')])
+
+    result = triage(model)
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # reported, not a crash
+    assert 'email_content' in result.stderr
+    assert len(model.requests) == 1  # the record never reached the cloud
+    events = read_trace(tmp_path / 'traces', printed_run_id(result.stderr))
+    assert [e.type for e in events][-1] == 'tool_output'  # the search ran; nothing after it
+
+
 def test_a_memory_that_isnt_a_store_stops_triage_before_any_request(triage, config_file, tmp_path):
     path = load_config(config_file).memory.path
     path.parent.mkdir(parents=True)

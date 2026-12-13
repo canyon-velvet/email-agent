@@ -158,35 +158,6 @@ class MemoryStore:
             for at, record_id, action, before, after, why, by in rows
         ]
 
-    def _read(self, sql: str) -> list[Any]:
-        """The rows `sql` selects, or none if the store isn't made yet."""
-        if not self._is_made():  # connect() would create the file
-            return []
-        with closing(sqlite3.connect(self._path)) as db:
-            self._check(db)
-            return db.execute(sql).fetchall()
-
-    def _is_made(self) -> bool:
-        """Whether the file exists and holds something.
-
-        connect() creates the file before the schema is written, so a first write that
-        failed leaves 0 bytes. SQLite reads that as an empty database, so it is no store.
-        """
-        return self._path.exists() and self._path.stat().st_size > 0
-
-    def _check(self, db: sqlite3.Connection) -> None:
-        """Raise NotAMemoryStoreError unless `db` is a file this store made."""
-        try:
-            (application_id,) = db.execute('PRAGMA application_id').fetchone()
-        except sqlite3.DatabaseError as e:
-            # Only 'file is not a database' means not ours. A locked, unreadable, or
-            # damaged store raises as it is, so it's never called something else.
-            if e.sqlite_errorcode != sqlite3.SQLITE_NOTADB:
-                raise
-            application_id = None
-        if application_id != APPLICATION_ID:
-            raise NotAMemoryStoreError(f'{self._path} is not a memory store')
-
     def search(self, query: str, limit: int) -> list[MemoryRecord]:
         """The records that match any word of `query`, best match first, at most `limit`.
 
@@ -219,6 +190,9 @@ class MemoryStore:
                     (match, limit),
                 )
             ]
+            # End the read the INSERT above began, so the UPDATE asks for the write lock
+            # afresh and waits for another writer, rather than failing at once.
+            db.commit()
             with db:
                 db.executemany(
                     'UPDATE records SET usage_count = usage_count + 1 WHERE id = ?',
@@ -226,6 +200,35 @@ class MemoryStore:
                 )
         by_id = {record.id: record for record in self.records()}
         return [by_id[i] for i in ids]
+
+    def _read(self, sql: str) -> list[Any]:
+        """The rows `sql` selects, or none if the store isn't made yet."""
+        if not self._is_made():  # connect() would create the file
+            return []
+        with closing(sqlite3.connect(self._path)) as db:
+            self._check(db)
+            return db.execute(sql).fetchall()
+
+    def _is_made(self) -> bool:
+        """Whether the file exists and holds something.
+
+        connect() creates the file before the schema is written, so a first write that
+        failed leaves 0 bytes. SQLite reads that as an empty database, so it is no store.
+        """
+        return self._path.exists() and self._path.stat().st_size > 0
+
+    def _check(self, db: sqlite3.Connection) -> None:
+        """Raise NotAMemoryStoreError unless `db` is a file this store made."""
+        try:
+            (application_id,) = db.execute('PRAGMA application_id').fetchone()
+        except sqlite3.DatabaseError as e:
+            # Only 'file is not a database' means not ours. A locked, unreadable, or
+            # damaged store raises as it is, so it's never called something else.
+            if e.sqlite_errorcode != sqlite3.SQLITE_NOTADB:
+                raise
+            application_id = None
+        if application_id != APPLICATION_ID:
+            raise NotAMemoryStoreError(f'{self._path} is not a memory store')
 
 
 def _from_json(text: str | None) -> MemoryRecord | None:
