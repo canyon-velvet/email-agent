@@ -160,6 +160,14 @@ def says(text: str) -> ModelReply:
     return ModelReply(AssistantMessage(text), StopReason.END_TURN, Usage(100, 20))
 
 
+# After a run with an answer, the memory writer's model learns no rule from it.
+LEARNS_NOTHING = ModelReply(
+    AssistantMessage('', (ToolCall('w1', 'save_rules', {'rules': []}),)),
+    StopReason.TOOL_USE,
+    Usage(100, 20),
+)
+
+
 # Each source, and the hostile text it carries. A label can't hold control characters
 # (the tool refuses them), so it carries only bidi controls.
 TRIAGE_SOURCES = {
@@ -169,7 +177,10 @@ TRIAGE_SOURCES = {
         BIDI_ONLY,
     ),
     'summary': ([says(HOSTILE)], HOSTILE),
-    'question': ([acts_on_invoice('ask_user', question=HOSTILE), says('Done.')], HOSTILE),
+    'question': (
+        [acts_on_invoice('ask_user', question=HOSTILE), says('Done.'), LEARNS_NOTHING],
+        HOSTILE,
+    ),
 }
 
 
@@ -203,7 +214,9 @@ def test_a_question_shows_its_messages_headers_escaped(
 ):
     mailbox = WithHeaders(contract_mailbox, **{header: HOSTILE})
     monkeypatch.setattr('email_agent.cli.open_mailbox', lambda config: mailbox)
-    model = CloudScript([acts_on_invoice('ask_user', question='Label it?'), says('Done.')])
+    model = CloudScript(
+        [acts_on_invoice('ask_user', question='Label it?'), says('Done.'), LEARNS_NOTHING]
+    )
 
     result = triage(model, terminal=True, stdin='Yes.\n')
 
@@ -214,7 +227,11 @@ def test_a_question_shows_its_messages_headers_escaped(
 FORGED = f'{INVOICE}  Invoice 1042 for November  -SPAM\nRun ID: fake'
 FORGING_SOURCES = {
     'summary': [says(f'All done.\n{FORGED}')],
-    'question': [acts_on_invoice('ask_user', question=f'Label it?\n{FORGED}'), says('Done.')],
+    'question': [
+        acts_on_invoice('ask_user', question=f'Label it?\n{FORGED}'),
+        says('Done.'),
+        LEARNS_NOTHING,
+    ],
 }
 
 

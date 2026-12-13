@@ -64,6 +64,26 @@ def test_a_config_picks_the_mailbox_and_the_agents_model(contract_mailbox, tmp_p
     assert config.memory.search_limit == 5  # the default
 
 
+def test_the_memory_writer_defaults_to_claude_haiku(contract_mailbox, tmp_path):
+    config = load_config(write(tmp_path, config_text(contract_mailbox)))
+
+    assert (config.models.memory_writer.provider, config.models.memory_writer.model) == (
+        'claude',
+        'claude-haiku-5-5',
+    )
+
+
+def test_a_config_may_set_the_memory_writers_model(contract_mailbox, tmp_path):
+    text = config_text(contract_mailbox) + (
+        "\n[models.memory_writer]\nprovider = 'claude'\nmodel = 'claude-sonnet-5-5'\n"
+    )
+
+    config = load_config(write(tmp_path, text))
+
+    assert config.models.memory_writer.model == 'claude-sonnet-5-5'
+    assert config.models.agent.model == 'claude-opus-5-5'  # each role has its own
+
+
 def test_a_config_may_set_how_many_records_a_memory_search_returns(contract_mailbox, tmp_path):
     text = config_text(contract_mailbox) + 'search_limit = 12\n'
 
@@ -146,6 +166,10 @@ def test_the_example_config_opens_the_fixture_mailbox_with_claude(contract_mailb
         open_mailbox(config.mail).list_unread() == FixtureProvider(contract_mailbox).list_unread()
     )
     assert (config.models.agent.provider, config.models.agent.model) == (
+        'claude',
+        'claude-haiku-5-5',
+    )
+    assert (config.models.memory_writer.provider, config.models.memory_writer.model) == (
         'claude',
         'claude-haiku-5-5',
     )
@@ -259,6 +283,14 @@ VALID_MEMORY = "[memory]\npath = 'memory/memory.db'\n"
             VALID_MAIL + "[models.agent]\nprovider = 'claude'\n" + VALID_MEMORY,
             ['models.agent.model'],
             id='missing-model',
+        ),
+        pytest.param(
+            VALID_MAIL
+            + VALID_AGENT
+            + VALID_AGENT.replace('agent', 'memory_writer').replace("'claude'", "'openai'")
+            + VALID_MEMORY,
+            ['models.memory_writer.provider', 'claude'],
+            id='unknown-memory-writer-provider',
         ),
         pytest.param(
             VALID_MAIL + VALID_AGENT.replace("'claude-opus-5-5'", "''") + VALID_MEMORY,
