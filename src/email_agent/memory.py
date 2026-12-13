@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+import re
 
 from email_agent.mail.mail_provider import DataOrigin
 
@@ -185,6 +186,37 @@ class MemoryStore:
             application_id = None
         if application_id != APPLICATION_ID:
             raise NotAMemoryStoreError(f'{self._path} is not a memory store')
+
+    def search(self, query: str, limit: int) -> list[MemoryRecord]:
+        words = re.findall(r'\w+', query)
+        if not words:
+            return []
+        if not self._is_made():
+            return []
+        match = ' OR '.join(f'"{word}"' for word in words)
+        with closing(sqlite3.connect(self._path)) as db:
+            self._check(db)
+            db.execute(
+                "CREATE VIRTUAL TABLE temp.found USING fts5(text, tokenize='porter unicode61');"
+            )
+            db.execute('INSERT INTO temp.found (rowid, text) SELECT id, text FROM records;')
+            ids = [
+                rowid
+                for (rowid,) in db.execute(
+                    'SELECT rowid FROM temp.found WHERE found MATCH ? ORDER BY rank LIMIT ?',
+                    (match, limit),
+                )
+            ]
+            with db:
+                db.executemany(
+                    'UPDATE records SET usage_count = usage_count + 1 WHERE id = ?',
+                    [(i,) for i in ids],
+                )
+        by_id = {record.id: record for record in self.records()}
+        return [by_id[i] for i in ids]
+
+            
+
 
 
 def _from_json(text: str | None) -> MemoryRecord | None:

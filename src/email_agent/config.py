@@ -24,7 +24,7 @@ import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from email_agent.mail.fixture_provider import FixtureProvider
 from email_agent.mail.mail_provider import MailProvider
@@ -75,6 +75,7 @@ class MemoryConfig(_Strict):
     """The `[memory]` section: where the memory store is."""
 
     path: Path  # made absolute by load_config, like mail.path; the file need not exist yet
+    search_limit: int = Field(default=5, ge=1)
 
 
 class Config(_Strict):

@@ -12,6 +12,7 @@ from email_agent.tools.action_tools import (
 from email_agent.tools.ask_user import AskUser
 from email_agent.tools.inbox_tools import FetchUnreadEmails, ReadEmail
 from email_agent.tools.tool import MailTool, Tool, ToolError, ToolInput, ToolOutcome
+from email_agent.tools.search_memory import SearchMemory
 
 # The mail tools triage offers, in the order the model sees them: the inbox tools, then
 # the triage actions. All are eager until the tool registry (M3). A tool added here is
@@ -46,4 +47,5 @@ __all__ = [
     'TrashEmail',
     'DraftReply',
     'AskUser',
+    'SearchMemory'
 ]
