@@ -10,6 +10,7 @@ import json
 import pytest
 
 from email_agent.mail import FixtureProvider
+from email_agent.memory import MemoryStore
 from email_agent.model import (
     AssistantMessage,
     ModelReply,
@@ -68,7 +69,10 @@ def triage_with(
     mailbox: FixtureProvider, model: CloudScript | LocalScript, user: ScriptedUser, tmp_path
 ) -> tuple[TriageRun, list[TraceEvent]]:
     trace = start_run(tmp_path)
-    run = run_triage(mailbox, ModelRouter({model.destination: model}), trace, user)
+    memory = MemoryStore(tmp_path / 'memory.db')
+    run = run_triage(
+        mailbox, ModelRouter({model.destination: model}), trace, user, memory, search_limit=5
+    )
     return run, read_trace(tmp_path, trace.run_id)
 
 
@@ -134,6 +138,8 @@ def test_the_question_and_answer_are_in_the_trace_before_the_run_goes_on(
             ModelRouter({'cloud': model}),
             trace,
             ScriptedUser([ANSWER]),
+            MemoryStore(tmp_path / 'memory.db'),
+            search_limit=5,
         )
 
     events = read_trace(tmp_path, trace.run_id)

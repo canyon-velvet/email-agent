@@ -61,6 +61,13 @@ def test_a_config_picks_the_mailbox_and_the_agents_model(contract_mailbox, tmp_p
     assert config.mail.path.resolve() == contract_mailbox.resolve()
     assert config.models.agent.provider == 'claude'
     assert config.models.agent.model == 'claude-opus-5-5'
+    assert config.memory.search_limit == 5  # the default
+
+
+def test_a_config_may_set_how_many_records_a_memory_search_returns(contract_mailbox, tmp_path):
+    text = config_text(contract_mailbox) + 'search_limit = 12\n'
+
+    assert load_config(write(tmp_path, text)).memory.search_limit == 12
 
 
 def test_a_relative_mailbox_path_is_relative_to_the_config_file(
@@ -296,6 +303,16 @@ VALID_MEMORY = "[memory]\npath = 'memory/memory.db'\n"
             VALID_MAIL + VALID_AGENT + VALID_MEMORY.replace('memory/', '~nosuchuser-xyz/'),
             ['memory.path', 'nosuchuser-xyz'],
             id='unknown-home-memory',
+        ),
+        pytest.param(
+            VALID_MAIL + VALID_AGENT + VALID_MEMORY + 'search_limit = 0\n',
+            ['memory.search_limit'],
+            id='search-limit-zero',
+        ),
+        pytest.param(
+            VALID_MAIL + VALID_AGENT + VALID_MEMORY + "search_limit = 'many'\n",
+            ['memory.search_limit'],
+            id='search-limit-not-a-number',
         ),
     ],
 )

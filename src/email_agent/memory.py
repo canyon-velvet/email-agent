@@ -8,6 +8,7 @@ local-first tool: no server, and the file stays on this machine.
 """
 
 import json
+import re
 import sqlite3
 from contextlib import closing
 from dataclasses import asdict, dataclass
@@ -156,6 +157,49 @@ class MemoryStore:
             MemoryChange(at, record_id, action, _from_json(before), _from_json(after), why, by)
             for at, record_id, action, before, after, why, by in rows
         ]
+
+    def search(self, query: str, limit: int) -> list[MemoryRecord]:
+        """The records that match any word of `query`, best match first, at most `limit`.
+
+        Matching ignores case and word endings ("newsletter" finds "newsletters"), and
+        ranks by BM25: records that match more of the words, and rarer ones, come first.
+        Every word is searched as a plain word, so quotes and search operators in the
+        query can't break it. Each record returned has its usage count raised, and comes
+        back with the new count. Raising it is not a change to what memory says, so it
+        isn't logged and leaves `updated_at` alone. A query with no words, or a store not
+        made yet, gives no records; a file that isn't a store raises NotAMemoryStoreError.
+        """
+        words = re.findall(r'\w+', query)
+        if not words:
+            return []
+        if not self._is_made():
+            return []
+        match = ' OR '.join(f'"{word}"' for word in words)
+        with closing(sqlite3.connect(self._path)) as db:
+            self._check(db)
+            # A full-text index built for this search only: a temp table lives as long as
+            # the connection, so there is no index on disk to migrate or keep in sync.
+            db.execute(
+                "CREATE VIRTUAL TABLE temp.found USING fts5(text, tokenize='porter unicode61');"
+            )
+            db.execute('INSERT INTO temp.found (rowid, text) SELECT id, text FROM records;')
+            ids = [
+                rowid
+                for (rowid,) in db.execute(
+                    'SELECT rowid FROM temp.found WHERE found MATCH ? ORDER BY rank LIMIT ?',
+                    (match, limit),
+                )
+            ]
+            # End the read the INSERT above began, so the UPDATE asks for the write lock
+            # afresh and waits for another writer, rather than failing at once.
+            db.commit()
+            with db:
+                db.executemany(
+                    'UPDATE records SET usage_count = usage_count + 1 WHERE id = ?',
+                    [(i,) for i in ids],
+                )
+        by_id = {record.id: record for record in self.records()}
+        return [by_id[i] for i in ids]
 
     def _read(self, sql: str) -> list[Any]:
         """The rows `sql` selects, or none if the store isn't made yet."""

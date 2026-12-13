@@ -10,9 +10,10 @@ from dataclasses import dataclass
 
 from email_agent.agent import RunResult, run_agent
 from email_agent.mail import Draft, MailProvider
+from email_agent.memory import MemoryStore
 from email_agent.prompts import TRIAGE_SYSTEM_PROMPT, TRIAGE_TASK
 from email_agent.router import ModelRouter
-from email_agent.tools import MAIL_TOOLS, AskUser
+from email_agent.tools import MAIL_TOOLS, AskUser, SearchMemory, Tool
 from email_agent.trace import Trace
 from email_agent.user import User
 
@@ -61,17 +62,26 @@ def mailbox_changes(
     return message_changes
 
 
-def run_triage(mailbox: MailProvider, router: ModelRouter, trace: Trace, user: User) -> TriageRun:
+def run_triage(
+    mailbox: MailProvider,
+    router: ModelRouter,
+    trace: Trace,
+    user: User,
+    memory: MemoryStore,
+    *,
+    search_limit: int,
+) -> TriageRun:
     """Run the agent on the unread mail with the triage prompt, and diff the mailbox.
 
-    The agent gets the mail tools and ask_user, whose questions `user` answers. Takes a
-    started trace rather than a folder, so the caller still has the run ID if the run
-    raises: RoutingError before any request, or ModelError from the model.
+    The agent gets the mail tools, search_memory over `memory` (at most `search_limit`
+    records a search), and ask_user, whose questions `user` answers. Takes a started
+    trace rather than a folder, so the caller still has the run ID if the run raises:
+    RoutingError before any request, or ModelError from the model.
     """
     before = mailbox.snapshot()
     before_drafts_count = len(mailbox.list_drafts())
-    tools = [cls(mailbox) for cls in MAIL_TOOLS]
-    tools += [AskUser(mailbox, user)]
+    tools: list[Tool] = [cls(mailbox) for cls in MAIL_TOOLS]
+    tools += [SearchMemory(memory, search_limit), AskUser(mailbox, user)]
 
     result = run_agent(
         TRIAGE_TASK,

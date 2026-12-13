@@ -303,7 +303,7 @@ class TerminalUser:
 def triage(
     config_path: Annotated[
         Path,
-        typer.Option('--config', help='The run config: which mailbox, and which model.'),
+        typer.Option('--config', help='The run config: which mailbox, model, and memory.'),
     ],
     trace_dir: Annotated[
         Path,
@@ -314,18 +314,27 @@ def triage(
     try:
         config = load_config(config_path)
         mailbox = open_mailbox(config.mail)
+        memory = MemoryStore(config.memory.path)
+        memory.records()  # a file that isn't a memory store stops the run before any request
         client = make_model_client(config.models.agent)
-    except (ConfigError, ModelError) as e:
+    except (ConfigError, ModelError, NotAMemoryStoreError) as e:
         typer.echo(str(e), err=True)
         raise typer.Exit(code=1) from None
 
     trace = start_run(trace_dir)
     try:
-        run = run_triage(mailbox, ModelRouter({client.destination: client}), trace, TerminalUser())
-    except RoutingError as e:  # e.g. real email with only a cloud model
-        typer.echo(str(e), err=True)
-        raise typer.Exit(code=1) from None
-    except ModelError as e:  # failed mid-run: the trace shows how far it got
+        run = run_triage(
+            mailbox,
+            ModelRouter({client.destination: client}),
+            trace,
+            TerminalUser(),
+            memory,
+            search_limit=config.memory.search_limit,
+        )
+    except (RoutingError, ModelError) as e:
+        # Either can stop a run part-way, so the run ID leads to how far it got. Routing
+        # refuses data from real email, in the mailbox or found in memory, with only a
+        # cloud model.
         typer.echo(str(e), err=True)
         typer.echo(f'Run ID: {trace.run_id}', err=True)
         raise typer.Exit(code=1) from None

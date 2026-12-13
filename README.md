@@ -60,7 +60,9 @@ uv run email-agent memory add "Archive newsletters from Acme once they are read.
 uv run email-agent memory list --config examples/config.toml
 ```
 
-`memory add` prints the new rule's ID. `memory list` shows each record's ID, type (`rule` or `fact`), source (`user_direct` for what you typed, `email_derived` for what the agent read in mail), and text. Every change also goes into a change log in the same file: when, the record before and after, why, and by whom. Triage doesn't read memory yet.
+`memory add` prints the new rule's ID. `memory list` shows each record's ID, type (`rule` or `fact`), source (`user_direct` for what you typed, `email_derived` for what the agent read in mail), and text. Every change also goes into a change log in the same file: when, the record before and after, why, and by whom.
+
+Triage searches memory before acting on each message, follows a rule that matches, and asks you only when memory has no answer. A search matches records by keyword (any of its words, ignoring case and word endings, such as "newsletter" and "newsletters"), best match first, up to `memory.search_limit` records (default 5). If a search returns anything that came from real email, the rest of that run stays on the local model, or stops if none is configured: nothing from real email goes to the cloud.
 
 ## Trace retention
 
