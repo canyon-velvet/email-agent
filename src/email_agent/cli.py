@@ -15,6 +15,7 @@ import typer
 from email_agent.config import ConfigError, load_config, make_model_client, open_mailbox
 from email_agent.mail import FixtureProvider, MailProvider, MessageNotFoundError
 from email_agent.memory import MemoryStore, NotAMemoryStoreError
+from email_agent.memory_writer import learn_rules
 from email_agent.model import ModelError
 from email_agent.router import ModelRouter, RoutingError
 from email_agent.trace import RunNotFoundError, prune_runs, read_trace, start_run
@@ -317,6 +318,7 @@ def triage(
         memory = MemoryStore(config.memory.path)
         memory.records()  # a file that isn't a memory store stops the run before any request
         client = make_model_client(config.models.agent)
+        writer = make_model_client(config.models.memory_writer)
     except (ConfigError, ModelError, NotAMemoryStoreError) as e:
         typer.echo(str(e), err=True)
         raise typer.Exit(code=1) from None
@@ -351,8 +353,29 @@ def triage(
         _echo(f'{change.message_id}  {subject}  {" ".join(labels)}')
         for draft in change.drafts:
             _echo(f'draft: {draft.body}', indent='    ')
+
+    # Your answers become rules, even if the run stopped early: they're yours either way.
+    learning_error = None
+    try:
+        learned = learn_rules(
+            read_trace(trace_dir, trace.run_id),
+            router=ModelRouter({writer.destination: writer}),
+            memory=memory,
+            trace=trace,
+        )
+    except (RoutingError, ModelError) as e:
+        learned, learning_error = [], e
+    for record in learned:
+        first, _, rest = record.text.partition('\n')
+        _echo(f'Learned rule {record.id}: {first}')
+        if rest:
+            # Indented, so a rule's text can't pose as a change or the run ID.
+            _echo(rest, indent='    ')
     _echo(f'Run ID: {trace.run_id}')
 
     if run.result.status != 'end_turn':
         typer.echo(f'The run stopped early: {run.result.status}', err=True)
+    if learning_error is not None:
+        typer.echo(f'No rules were learned from your answers: {learning_error}', err=True)
+    if run.result.status != 'end_turn' or learning_error is not None:
         raise typer.Exit(code=1)
