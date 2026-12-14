@@ -19,15 +19,22 @@ from collections.abc import Sequence
 from dataclasses import asdict
 from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, AfterValidator, ValidationError
 
 from email_agent.agent import as_json
-from email_agent.mail.mail_provider import DataOrigin
 from email_agent.memory import MemoryRecord, MemoryStore
 from email_agent.model import ModelRequest, StopReason, ToolSchema, UserMessage
 from email_agent.prompts import MEMORY_WRITER_ANSWER, MEMORY_WRITER_PROMPT
 from email_agent.router import ModelRouter
 from email_agent.trace import Trace, TraceEvent
+
+
+def _has_text(text: str) -> str:
+    # str.strip, as MemoryStore.add uses: it also strips control characters pydantic keeps.
+    text = text.strip()
+    if not text:
+        raise ValueError('a rule needs text')
+    return text
 
 
 class ProposedRule(BaseModel):
@@ -38,7 +45,8 @@ class ProposedRule(BaseModel):
     answer: int = Field(
         description='The number of the answer the rule comes from, as in "Answer 2".'
     )
-    rule: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = Field(
+    rule: Annotated[str, AfterValidator(_has_text)] = Field(
+        min_length=1,
         description=(
             'The rule, in one or two plain sentences: what it applies to, what to do, '
             'and any exceptions the user gave.'
@@ -89,14 +97,14 @@ def learn_rules(
                     fetched_emails[email['id']] = {
                         'sender': email['sender'],
                         'subject': email['subject'],
-                        'origin': event.payload['origin'],
                     }
             elif call['name'] == 'ask_user':
+                if not event.payload['output']['answer'].strip():
+                    continue  # Enter alone: no answer, so it can make no rule
                 answers[number] = {
                     'question': call['arguments']['question'],
                     'message_id': call['arguments']['message_id'],
                     'answer': event.payload['output']['answer'],
-                    'origin': event.payload['origin'],
                 }
                 number += 1
 
@@ -104,13 +112,9 @@ def learn_rules(
         return []
 
     texts: list[str] = []
-    origins: list[DataOrigin] = []
     for number, ans in answers.items():
         # None for a message no fetch in this run listed, such as one already read.
         email = fetched_emails.get(ans['message_id'])
-        origins.append(ans['origin'])
-        if email:
-            origins.append(email['origin'])
         texts.append(
             MEMORY_WRITER_ANSWER.format(
                 number=number,
@@ -124,6 +128,9 @@ def learn_rules(
     model_request = ModelRequest(
         system=MEMORY_WRITER_PROMPT, messages=(message,), tools=(SAVE_RULES,)
     )
+    # The agent wrote each question after reading whatever it had read so far, so the
+    # request is as sensitive as anything in the run.
+    origins = [e.payload['origin'] for e in events if e.type == 'tool_output']
     client, decision = router.route(origins)
     trace.append(
         'model_request',
@@ -173,7 +180,7 @@ def learn_rules(
             type='rule',
             text=proposal.rule,
             source='user_direct',
-            origin=ans['origin'],
+            origin=decision.tag,
             why=f'You answered "{ans["answer"]}" to "{ans["question"]}"',
             by=f'memory writer, run {trace.run_id}',
         )
