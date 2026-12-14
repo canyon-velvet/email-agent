@@ -26,7 +26,7 @@ from email_agent.model import (
     UserMessage,
 )
 from email_agent.prompts import MEMORY_WRITER_ANSWER, MEMORY_WRITER_PROMPT
-from email_agent.router import ModelRouter, RoutingError
+from email_agent.router import Destination, ModelRouter, RoutingError
 from email_agent.trace import Trace, TraceEvent, read_trace, start_run
 from email_agent.triage import run_triage
 from email_agent.user import ScriptedUser
@@ -377,7 +377,9 @@ def test_a_run_that_found_real_email_in_memory_sends_its_answers_only_to_a_local
     trace, events, memory = triage_run(
         tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE], search='CI failures'
     )
-    writers = {d: ScriptedModelClient([saves(rule(1, RULE))]) for d in ('cloud', 'local')}
+    writers: dict[Destination, ScriptedModelClient] = {
+        d: ScriptedModelClient([saves(rule(1, RULE))]) for d in ('cloud', 'local')
+    }
 
     learn_rules(events, router=ModelRouter(writers), memory=memory, trace=trace)
 

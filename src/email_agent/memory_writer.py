@@ -19,7 +19,7 @@ from collections.abc import Sequence
 from dataclasses import asdict
 from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, AfterValidator, ValidationError
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 
 from email_agent.agent import as_json
 from email_agent.memory import MemoryRecord, MemoryStore
@@ -50,7 +50,7 @@ class ProposedRule(BaseModel):
         description=(
             'The rule, in one or two plain sentences: what it applies to, what to do, '
             'and any exceptions the user gave.'
-        )
+        ),
     )
 
 
@@ -84,7 +84,7 @@ def learn_rules(
     may see the answers, and ModelError if the model call fails.
     """
     calls: dict[str, dict[str, Any]] = {}  # call ID -> the tool_call event's payload
-    fetched_emails: dict[str, dict[str, Any]] = {}  # message ID -> sender, subject, origin
+    fetched_emails: dict[str, dict[str, Any]] = {}  # message ID -> sender, subject
     answers: dict[int, dict[str, Any]] = {}  # numbered from 1, as the model cites them
     number = 1
     for event in events:
