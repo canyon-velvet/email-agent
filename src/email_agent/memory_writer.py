@@ -81,7 +81,7 @@ def learn_rules(
     `trace` is that run's trace: it gets the writer's request and reply, then a
     `memory_op` event for each rule added and a `memory_rejected` event for each
     rejected. Raises RoutingError, before sending anything, if no model in `router`
-    may see the answers, and ModelError if the model call fails.
+    may see what the run read, and ModelError if the model call fails.
     """
     calls: dict[str, dict[str, Any]] = {}  # call ID -> the tool_call event's payload
     fetched_emails: dict[str, dict[str, Any]] = {}  # message ID -> sender, subject
