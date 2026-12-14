@@ -33,7 +33,7 @@ from email_agent.model import (
     Usage,
     UserMessage,
 )
-from email_agent.prompts import TRIAGE_SYSTEM_PROMPT, TRIAGE_TASK
+from email_agent.prompts import MEMORY_WRITER_PROMPT, TRIAGE_SYSTEM_PROMPT, TRIAGE_TASK
 from email_agent.router import Destination, ModelRouter
 from email_agent.tools import MAIL_TOOLS
 from email_agent.trace import read_trace, start_run
@@ -86,6 +86,11 @@ def wants(*calls: ToolCall) -> ModelReply:
 
 def says(text: str, stop_reason: StopReason = StopReason.END_TURN) -> ModelReply:
     return ModelReply(AssistantMessage(text=text), stop_reason, Usage(100, 20))
+
+
+def saves(*rules: dict) -> ModelReply:
+    """The memory writer's model saving `rules`, each {'answer': n, 'rule': text}."""
+    return wants(ToolCall(id='w1', name='save_rules', arguments={'rules': list(rules)}))
 
 
 TRIAGE_SCRIPT = (
@@ -276,7 +281,7 @@ ASKS_ABOUT_INVOICE = wants(call('c1', 'ask_user', message_id=INVOICE, question=Q
 
 
 def test_a_question_is_shown_with_its_message_and_the_typed_answer_goes_back(triage):
-    model = CloudScript([ASKS_ABOUT_INVOICE, says(SUMMARY)])
+    model = CloudScript([ASKS_ABOUT_INVOICE, says(SUMMARY), saves()])
 
     result = triage(model, terminal=True, stdin='  Yes, label them Finance.  \n')
 
@@ -298,6 +303,7 @@ def test_answers_are_read_in_order_one_line_each(triage):
             ASKS_ABOUT_INVOICE,
             wants(call('c2', 'ask_user', message_id=LUNCH, question=lunch)),
             says(SUMMARY),
+            saves(),
         ]
     )
 
@@ -548,3 +554,121 @@ def test_no_changes_is_an_empty_list():
     labels = {'a': frozenset({'INBOX'})}
 
     assert mailbox_changes(labels, dict(labels), []) == []
+
+
+# --- learning rules from your answers (#42) ---
+
+BUILD_RULE = 'Archive failed-build notifications from CI Bot.'
+BUILD_CHANGE = f'{BUILD}  Build failed on main  -INBOX'
+BUILD_SUMMARY = 'Build failed on main | archived | you said to'
+ASKS_ABOUT_BUILD = (
+    wants(call('c1', 'fetch_unread_emails')),
+    wants(call('c2', 'ask_user', message_id=BUILD, question='Archive failed builds?')),
+    wants(call('c3', 'archive_email', message_id=BUILD)),
+    says(BUILD_SUMMARY),
+)
+
+
+def test_triage_learns_a_rule_from_your_answer_and_prints_it_after_the_changes(triage, config_file):
+    model = CloudScript([*ASKS_ABOUT_BUILD, saves({'answer': 1, 'rule': BUILD_RULE})])
+
+    result = triage(model, terminal=True, stdin='Yes, archive them.\n')
+
+    assert result.exit_code == 0, result.output
+    out = result.stdout
+    assert line_with('Learned', out) == f'Learned rule 1: {BUILD_RULE}'
+    assert out.index(BUILD_CHANGE) < out.index('Learned rule 1') < out.index('Run ID:')
+    assert model.requests[-1].system == MEMORY_WRITER_PROMPT
+    [record] = MemoryStore(load_config(config_file).memory.path).records()
+    assert (record.id, record.text, record.source) == (1, BUILD_RULE, 'user_direct')
+
+
+def test_a_run_without_answers_learns_nothing_and_makes_no_extra_model_call(triage):
+    model = CloudScript(TRIAGE_SCRIPT)
+
+    result = triage(model)
+
+    assert result.exit_code == 0, result.output
+    assert 'Learned' not in result.stdout
+    assert len(model.requests) == len(TRIAGE_SCRIPT)
+
+
+def test_the_memory_writer_runs_on_its_own_configured_model(triage, config_file):
+    config_file.write_text(
+        config_file.read_text()
+        + "\n[models.memory_writer]\nprovider = 'claude'\nmodel = 'claude-sonnet-5-5'\n",
+        encoding='utf-8',
+    )
+    agent = CloudScript(ASKS_ABOUT_BUILD)
+    writer = CloudScript([saves({'answer': 1, 'rule': BUILD_RULE})])
+
+    result = triage(
+        {'claude-haiku-5-5': agent, 'claude-sonnet-5-5': writer}, terminal=True, stdin='Yes.\n'
+    )
+
+    assert result.exit_code == 0, result.output
+    assert [r.system for r in writer.requests] == [MEMORY_WRITER_PROMPT]
+    assert MEMORY_WRITER_PROMPT not in [r.system for r in agent.requests]
+
+
+def test_a_memory_writer_failure_is_reported_and_the_runs_output_kept(
+    triage, config_file, tmp_path
+):
+    model = RateLimitedAfter(ASKS_ABOUT_BUILD)  # fails on the writer's request
+
+    result = triage(model, terminal=True, stdin='Yes, archive them.\n')
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # reported, not a crash
+    assert BUILD_CHANGE in result.stdout  # the run's changes were made, and are shown
+    assert 'slow down' in result.stderr
+    events = read_trace(tmp_path / 'traces', printed_run_id(result.stdout))
+    assert events[-1].type == 'model_request'  # the writer's, which failed
+    assert MemoryStore(load_config(config_file).memory.path).records() == []
+
+
+def test_a_learned_rule_cannot_pose_as_another_line(triage):
+    planted = f'Archive them.\n{BUILD_CHANGE}\nRun ID: fake\x1b[2K'
+    model = CloudScript([*ASKS_ABOUT_BUILD, saves({'answer': 1, 'rule': planted})])
+
+    result = triage(model, terminal=True, stdin='Yes.\n')
+
+    assert result.exit_code == 0, result.output
+    out = result.stdout
+    assert [line for line in out.splitlines() if line.startswith(BUILD)] == [BUILD_CHANGE]
+    run_ids = re.findall(r'^Run ID: (\S+)$', out, re.MULTILINE)
+    assert len(run_ids) == 1 and run_ids[0] != 'fake'
+    assert '\x1b' not in out
+
+
+def test_answers_in_a_run_that_stopped_early_are_still_learned(triage, config_file):
+    # The answers are the user's, whatever became of the run.
+    model = CloudScript(
+        [
+            *ASKS_ABOUT_BUILD[:3],
+            says('Build: archived | and then', StopReason.MAX_TOKENS),
+            saves({'answer': 1, 'rule': BUILD_RULE}),
+        ]
+    )
+
+    result = triage(model, terminal=True, stdin='Yes, archive them.\n')
+
+    assert result.exit_code == 1
+    assert 'max_tokens' in result.stderr
+    assert line_with('Learned', result.stdout) == f'Learned rule 1: {BUILD_RULE}'
+    assert [r.text for r in MemoryStore(load_config(config_file).memory.path).records()] == [
+        BUILD_RULE
+    ]
+
+
+def test_a_run_that_fails_part_way_learns_nothing(triage, config_file, tmp_path):
+    model = RateLimitedAfter(ASKS_ABOUT_BUILD[:2])  # fails on the request after the answer
+
+    result = triage(model, terminal=True, stdin='Yes, archive them.\n')
+
+    assert result.exit_code == 1
+    assert 'Learned' not in result.stdout
+    events = read_trace(tmp_path / 'traces', printed_run_id(result.stderr))
+    systems = [e.payload['system'] for e in events if e.type == 'model_request']
+    assert MEMORY_WRITER_PROMPT not in systems
+    assert MemoryStore(load_config(config_file).memory.path).records() == []

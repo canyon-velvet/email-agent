@@ -12,6 +12,10 @@ path = "../tests/fixtures/mailboxes/contract"   # fake, Gmail-shaped mail
 provider = "claude"
 model = "claude-haiku-5-5"
 
+[models.memory_writer]                          # turns your answers into rules after a run
+provider = "claude"                             # optional: Claude Haiku 5.5 if left out
+model = "claude-haiku-5-5"
+
 [memory]                                        # rules and facts kept between runs
 path = "../memory_db/memory.db"                 # git-ignored: memory can hold what mail says
 search_limit = 5                                # the most records one search_memory returns

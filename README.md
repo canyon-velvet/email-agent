@@ -47,7 +47,7 @@ Triage the unread mail with the configured model:
 uv run --env-file .env email-agent triage --config examples/config.toml
 ```
 
-It prints the model's summary (one line per message: what it did, and why), then what actually changed (labels added and removed, drafts created), then the run ID. `uv run email-agent trace show <run-id>` shows every step of that run: each request, reply, and tool call with its reason. Drafts are never sent, and the fixture mailbox keeps changes in memory only, so every run starts from the same mail.
+It prints the model's summary (one line per message: what it did, and why), then what actually changed (labels added and removed, drafts created), then the rules it learned from your answers, then the run ID. `uv run email-agent trace show <run-id>` shows every step of that run: each request, reply, and tool call with its reason. Drafts are never sent, and the fixture mailbox keeps changes in memory only, so every run starts from the same mail.
 
 When the right action for a message is your choice and the message doesn't make it clear, the agent may stop and ask you one question, shown under the message's sender and subject. Type your answer and press Enter; the trace keeps both. Questions go to stderr, so you still see them when you send the report to a file. With no terminal (under cron, or with piped input) or at the end of input (Ctrl-D), no one can answer: the agent is told so, and told not to ask again in this run.
 
@@ -60,9 +60,11 @@ uv run email-agent memory add "Archive newsletters from Acme once they are read.
 uv run email-agent memory list --config examples/config.toml
 ```
 
-`memory add` prints the new rule's ID. `memory list` shows each record's ID, type (`rule` or `fact`), source (`user_direct` for what you typed, `email_derived` for what the agent read in mail), and text. Every change also goes into a change log in the same file: when, the record before and after, why, and by whom.
+`memory add` prints the new rule's ID. `memory list` shows each record's ID, type (`rule` or `fact`), source (`user_direct` for what you typed or answered, `email_derived` for what the agent read in mail), and text. Every change also goes into a change log in the same file: when, the record before and after, why, and by whom.
 
 Triage searches memory before acting on each message, follows a rule that matches, and asks you only when memory has no answer. A search matches records by keyword (any of its words, ignoring case and word endings, such as "newsletter" and "newsletters"), best match first, up to `memory.search_limit` records (default 5). If a search returns anything that came from real email, the rest of that run stays on the local model, or stops if none is configured: nothing from real email goes to the cloud.
+
+After a run, the memory writer turns your answers into rules, so the agent won't ask again: `triage` prints each as `Learned rule <id>: <text>`. It runs on its own model, `models.memory_writer` (Claude Haiku 5.5 unless the config sets it). It's sent your answers, the agent's questions, and each message's sender and subject, not the messages themselves; a blank answer counts as none. Each rule must cite one of your answers; any other is rejected, and so is all of a reply that doesn't fit the expected shape. Each rule, and each rejection, goes into the trace, and each rule into the change log, with the answer it came from. A question may quote anything the agent read, so if the run read real email, in the mailbox or found in memory, the writer's request goes only to a local model, and the rules it learns count as real email too. If the writer fails, the run's changes still stand: `triage` prints them and the run ID, then the error, and exits 1.
 
 ## Trace retention
 

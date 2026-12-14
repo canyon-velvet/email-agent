@@ -42,12 +42,17 @@ def config_file(contract_mailbox, tmp_path) -> Path:
 def triage(config_file, tmp_path, monkeypatch):
     """Run `email-agent triage` in-process, with `model` standing in for Claude.
 
-    `stdin` is what the user types. Unless `terminal` is set, stdin isn't a terminal, as
-    under cron or a pipe, so no one is there to answer the agent's questions.
+    `model` stands in for every role's model, or is a dict that picks one by the model
+    name each role is configured with. `stdin` is what the user types. Unless `terminal`
+    is set, stdin isn't a terminal, as under cron or a pipe, so no one is there to
+    answer the agent's questions.
     """
 
     def run(model, *args: str, terminal: bool = False, stdin: str = ''):
-        monkeypatch.setattr('email_agent.cli.make_model_client', lambda config: model)
+        if isinstance(model, dict):
+            monkeypatch.setattr('email_agent.cli.make_model_client', lambda c: model[c.model])
+        else:
+            monkeypatch.setattr('email_agent.cli.make_model_client', lambda config: model)
         if terminal:
             monkeypatch.setattr('email_agent.cli._stdin_is_terminal', lambda: True)
         trace_dir = str(tmp_path / 'traces')

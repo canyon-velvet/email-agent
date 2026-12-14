@@ -70,6 +70,7 @@ class Roles(_Strict):
     """The `[models]` section: one field per role, so a misspelled role is an error."""
 
     agent: LLMConfig  # runs the triage loop
+    memory_writer: LLMConfig = LLMConfig(provider='claude', model='claude-haiku-5-5')
 
 
 class MemoryConfig(_Strict):
