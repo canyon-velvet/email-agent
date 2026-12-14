@@ -1,22 +1,41 @@
+"""The memory writer: after a triage run, the user's answers become rules.
+
+    learn_rules(the run's trace events) -> the rules added
+      find each answered question, and its message's sender and subject
+      no answers: no model call
+      ask a model to word each lasting preference as a rule, routed by the most
+        sensitive origin of what it's sent
+      a reply that doesn't fit the schema stores nothing
+      add each rule that cites one of the run's answers; reject and log the rest
+
+Only the user's answers make rules, and code enforces it, not the prompt: a rule that
+cites no answer of this run is never stored. The model sees each message's sender and
+subject, never its body.
+"""
+
 from collections.abc import Sequence
 from dataclasses import asdict
-from typing import Annotated
+from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from email_agent.agent import as_json
+from email_agent.mail.mail_provider import DataOrigin
 from email_agent.memory import MemoryRecord, MemoryStore
 from email_agent.model import ModelRequest, StopReason, ToolSchema, UserMessage
 from email_agent.prompts import MEMORY_WRITER_ANSWER, MEMORY_WRITER_PROMPT
 from email_agent.router import ModelRouter
 from email_agent.trace import Trace, TraceEvent
 
+
 class ProposedRule(BaseModel):
     """One rule, and the answer it comes from."""
 
     model_config = ConfigDict(extra='forbid')
 
-    answer: int = Field(description='The number of the answer the rule comes from, as in "Answer 2".')
+    answer: int = Field(
+        description='The number of the answer the rule comes from, as in "Answer 2".'
+    )
     rule: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = Field(
         description=(
             'The rule, in one or two plain sentences: what it applies to, what to do, '
@@ -24,7 +43,10 @@ class ProposedRule(BaseModel):
         )
     )
 
+
 class RuleProposals(BaseModel):
+    """What save_rules takes: every rule the model proposes."""
+
     model_config = ConfigDict(extra='forbid')
 
     rules: list[ProposedRule] = Field(
@@ -35,15 +57,23 @@ class RuleProposals(BaseModel):
 SAVE_RULES = ToolSchema(
     'save_rules',
     "Save the standing rules learned from the user's answers. Call it once, with every rule.",
-    RuleProposals.model_json_schema()
+    RuleProposals.model_json_schema(),
 )
+
 
 def learn_rules(
     events: Sequence[TraceEvent], *, router: ModelRouter, memory: MemoryStore, trace: Trace
 ) -> list[MemoryRecord]:
-    calls = {}
-    fetched_emails = {}
-    answers = {}
+    """Turn the answers in a run's trace into rules, and return the rules added.
+
+    `trace` is that run's trace: it gets the writer's request and reply, then a
+    `memory_op` event for each rule added and a `memory_rejected` event for each
+    rejected. Raises RoutingError, before sending anything, if no model in `router`
+    may see the answers, and ModelError if the model call fails.
+    """
+    calls: dict[str, dict[str, Any]] = {}  # call ID -> the tool_call event's payload
+    fetched_emails: dict[str, dict[str, Any]] = {}  # message ID -> sender, subject, origin
+    answers: dict[int, dict[str, Any]] = {}  # numbered from 1, as the model cites them
     number = 1
     for event in events:
         if event.type == 'tool_call':
@@ -55,23 +85,24 @@ def learn_rules(
                     fetched_emails[email['id']] = {
                         'sender': email['sender'],
                         'subject': email['subject'],
-                        'origin': event.payload['origin']
+                        'origin': event.payload['origin'],
                     }
             elif call['name'] == 'ask_user':
                 answers[number] = {
                     'question': call['arguments']['question'],
                     'message_id': call['arguments']['message_id'],
                     'answer': event.payload['output']['answer'],
-                    'origin': event.payload['origin']
+                    'origin': event.payload['origin'],
                 }
                 number += 1
 
     if not answers:
         return []
 
-    texts = []
-    origins = []
+    texts: list[str] = []
+    origins: list[DataOrigin] = []
     for number, ans in answers.items():
+        # None for a message no fetch in this run listed, such as one already read.
         email = fetched_emails.get(ans['message_id'])
         origins.append(ans['origin'])
         if email:
@@ -82,11 +113,13 @@ def learn_rules(
                 sender=email['sender'] if email else '(unknown)',
                 subject=email['subject'] if email else '(unknown)',
                 question=ans['question'],
-                answer=ans['answer']
+                answer=ans['answer'],
             )
         )
     message = UserMessage('\n\n'.join(texts))
-    model_request = ModelRequest(system=MEMORY_WRITER_PROMPT, messages=(message,), tools=(SAVE_RULES,))
+    model_request = ModelRequest(
+        system=MEMORY_WRITER_PROMPT, messages=(message,), tools=(SAVE_RULES,)
+    )
     client, decision = router.route(origins)
     trace.append(
         'model_request',
@@ -120,13 +153,16 @@ def learn_rules(
         trace.append('memory_rejected', {'reason': f'The rules broke the schema: {e}'})
         return []
 
-    learned = []
+    learned: list[MemoryRecord] = []
     for proposal in proposals.rules:
         ans = answers.get(proposal.answer)
-        if ans is None:
+        if ans is None:  # cites no answer of this run, so it isn't the user's
             trace.append(
                 'memory_rejected',
-                {'reason': f'No answer {proposal.answer} in this run.', 'rule': proposal.model_dump()},
+                {
+                    'reason': f'No answer {proposal.answer} in this run.',
+                    'rule': proposal.model_dump(),
+                },
             )
             continue
         record = memory.add(
@@ -134,18 +170,20 @@ def learn_rules(
             text=proposal.rule,
             source='user_direct',
             origin=ans['origin'],
-            why=f'You answered "{ans['answer']}" to "{ans['question']}"',
-            by=f'memory writer, run {trace.run_id}'
+            why=f'You answered "{ans["answer"]}" to "{ans["question"]}"',
+            by=f'memory writer, run {trace.run_id}',
         )
         trace.append(
             'memory_op',
             {
                 'op': 'add',
                 'record': asdict(record),
-                'answer': {'number': proposal.answer, 'question': ans['question'], 'text': ans['answer']},
+                'answer': {
+                    'number': proposal.answer,
+                    'question': ans['question'],
+                    'text': ans['answer'],
+                },
             },
         )
         learned.append(record)
     return learned
-
-
