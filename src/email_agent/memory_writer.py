@@ -4,13 +4,15 @@
       find each answered question, and its message's sender and subject
       no answers: no model call
       ask a model to word each lasting preference as a rule, routed by the most
-        sensitive origin of what it's sent
+        sensitive origin the run read
       a reply that doesn't fit the schema stores nothing
       add each rule that cites one of the run's answers; reject and log the rest
 
 Only the user's answers make rules, and code enforces it, not the prompt: a rule that
-cites no answer of this run is never stored. The model sees each message's sender and
-subject, never its body.
+cites no answer of this run is never stored. The model is sent the answers, the
+questions, and each message's sender and subject, not the messages. But the agent wrote
+the questions after reading them, and anything else the run read, so the request is
+routed, and its rules tagged, by the most sensitive origin in the whole run.
 """
 
 from collections.abc import Sequence
@@ -45,7 +47,9 @@ class ProposedRule(BaseModel):
 
 
 class RuleProposals(BaseModel):
-    """What save_rules takes: every rule the model proposes."""
+    """The rules learned from the user's answers."""
+
+    # Both docstrings here go into save_rules's schema: the model reads them.
 
     model_config = ConfigDict(extra='forbid')
 

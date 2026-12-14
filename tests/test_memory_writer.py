@@ -26,7 +26,7 @@ from email_agent.model import (
     UserMessage,
 )
 from email_agent.prompts import MEMORY_WRITER_ANSWER, MEMORY_WRITER_PROMPT
-from email_agent.router import Destination, ModelRouter, RoutingError
+from email_agent.router import ModelRouter, RoutingError
 from email_agent.trace import Trace, TraceEvent, read_trace, start_run
 from email_agent.triage import run_triage
 from email_agent.user import ScriptedUser
@@ -56,13 +56,18 @@ def triage_run(
     asks: list[tuple[str, str]],
     answers: list[str | None],
     origin: DataOrigin = 'synthetic',
+    search: str | None = None,
 ) -> tuple[Trace, list[TraceEvent], MemoryStore]:
-    """A triage run that asks each (message ID, question) in `asks`, and its trace."""
+    """A triage run that asks each (message ID, question) in `asks`, and its trace.
+
+    With `search`, the agent first searches memory for it.
+    """
     mailbox = FixtureProvider(CONTRACT)
     mailbox.data_origin = origin
     agent = ScriptedModelClient(
         [
             wants(call('f1', 'fetch_unread_emails')),
+            *([wants(call('s1', 'search_memory', query=search))] if search else []),
             *(
                 wants(call(f'q{i}', 'ask_user', message_id=m, question=q))
                 for i, (m, q) in enumerate(asks)
@@ -70,13 +75,12 @@ def triage_run(
             ModelReply(AssistantMessage(text='Done.'), StopReason.END_TURN, Usage()),
         ]
     )
-    # Real email may go only to a local model, so the run needs one.
-    destination: Destination = 'local' if origin == 'email_content' else 'cloud'
     trace = start_run(tmp_path / 'traces')
     memory = MemoryStore(tmp_path / 'memory.db')
     run_triage(
         mailbox,
-        ModelRouter({destination: agent}),
+        # Real email, in the mailbox or found in memory, may go only to a local model.
+        ModelRouter({'cloud': agent, 'local': agent}),
         trace,
         ScriptedUser(answers),
         memory,
@@ -182,8 +186,13 @@ def test_a_message_the_run_did_not_fetch_is_sent_as_unknown(tmp_path):
 
 @pytest.mark.parametrize(
     ('asks', 'answers'),
-    [([], []), ([(BUILD, ASK_BUILD)], [None])],
-    ids=['no-questions', 'no-one-answered'],
+    [
+        ([], []),
+        ([(BUILD, ASK_BUILD)], [None]),
+        ([(BUILD, ASK_BUILD)], ['']),  # Enter alone, as the terminal gives it
+        ([(BUILD, ASK_BUILD)], ['   ']),
+    ],
+    ids=['no-questions', 'no-one-answered', 'empty-answer', 'blank-answer'],
 )
 def test_a_run_without_answers_makes_no_model_call_and_learns_nothing(asks, answers, tmp_path):
     trace, events, memory = triage_run(tmp_path, asks, answers)
@@ -277,6 +286,7 @@ VALID = {'rules': [rule(1, RULE)]}
         saves(rule(1, '   ')),
         saves({**rule(1, RULE), 'source': 'user_direct'}),
         saves(rule(1, RULE), {'answer': 1}),
+        saves(rule(1, RULE), rule(1, '\x1c\x1f')),  # nothing but invisible separators
         ModelReply(
             AssistantMessage(text='', tool_calls=(ToolCall('w1', 'save_rules', VALID),)),
             StopReason.MAX_TOKENS,
@@ -294,6 +304,7 @@ VALID = {'rules': [rule(1, RULE)]}
         'blank-rule',
         'unknown-field',
         'one-bad-rule-spoils-all',
+        'invisible-rule',
         'cut-off',
     ],
 )
@@ -347,6 +358,34 @@ def test_the_writers_request_is_routed_by_where_the_answers_came_from(
     assert request['system'] == MEMORY_WRITER_PROMPT
     [record] = memory.records()
     assert record.origin == origin
+
+
+def test_a_run_that_found_real_email_in_memory_sends_its_answers_only_to_a_local_model(
+    tmp_path,
+):
+    # Fixture mail, but memory holds a fact read in real email. Once the agent has found
+    # it, any question it asks may quote it: the writer's request, and the rules it
+    # learns, are as sensitive as anything the run read.
+    MemoryStore(tmp_path / 'memory.db').add(
+        type='fact',
+        text='CI failures on main page the on-call team.',
+        source='email_derived',
+        origin='email_content',
+        why='Read in a real message.',
+        by='test',
+    )
+    trace, events, memory = triage_run(
+        tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE], search='CI failures'
+    )
+    writers = {d: ScriptedModelClient([saves(rule(1, RULE))]) for d in ('cloud', 'local')}
+
+    learn_rules(events, router=ModelRouter(writers), memory=memory, trace=trace)
+
+    assert (len(writers['cloud'].requests), len(writers['local'].requests)) == (0, 1)
+    [request] = added_events(tmp_path, trace, events, 'model_request')
+    assert request['tag'] == 'email_content'
+    [_, learned] = memory.records()
+    assert (learned.text, learned.origin) == (RULE, 'email_content')
 
 
 def test_answers_about_real_email_never_reach_a_cloud_only_writer(tmp_path):
