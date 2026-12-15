@@ -11,7 +11,7 @@ import json
 import re
 import sqlite3
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -58,6 +58,9 @@ class NotAMemoryStoreError(Exception):
     The message names the file. The file is left as it was.
     """
 
+class RecordNotFoundError(Exception):
+    """No record has this ID."""
+
 
 @dataclass(frozen=True)
 class MemoryRecord:
@@ -88,7 +91,7 @@ class MemoryChange:
 
     at: str
     record_id: int
-    action: Literal['add']
+    action: Literal['add', 'update', 'delete']
     before: MemoryRecord | None
     after: MemoryRecord | None
     why: str
@@ -148,6 +151,75 @@ class MemoryStore:
         )
         return [MemoryRecord(*row) for row in rows]
 
+    def update(self, record_id: int, *, text: str, why: str, by: str) -> MemoryChange:
+        if not text.strip():
+            raise ValueError('a memory record needs text')
+        if not self._is_made():
+            raise RecordNotFoundError(f'No record {record_id}.')
+        with closing(sqlite3.connect(self._path)) as db:
+            self._check(db)
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                now = datetime.now(UTC).isoformat()
+                row = db.execute(
+                    'SELECT id, type, text, source, origin, created_at, updated_at, usage_count FROM records WHERE id = ?',
+                    (record_id,),
+                ).fetchone()
+                if row is None:
+                    raise RecordNotFoundError(f'No record {record_id}.')
+                before = MemoryRecord(*row)
+                after = replace(before, text=text, updated_at=now)
+                db.execute(
+                    'UPDATE records SET text = ?, updated_at = ? WHERE id = ?',
+                    (text, now, record_id)
+                )
+                db.execute(
+                    'INSERT INTO changes (at, record_id, action, before, after, why, by)'
+                    ' VALUES (?, ?, ?, ?, ?, ?, ?)',
+                    (now, record_id, 'update', json.dumps(asdict(before)), json.dumps(asdict(after)), why, by),
+                )
+        return MemoryChange(
+            at=now,
+            record_id=record_id,
+            action='update',
+            before=before,
+            after=after,
+            why=why,
+            by=by
+        )
+
+    def delete(self, record_id: int, *, why: str, by: str) -> MemoryChange:
+        if not self._is_made():
+            raise RecordNotFoundError(f'No record {record_id}.')
+        with closing(sqlite3.connect(self._path)) as db:
+            self._check(db)
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                now = datetime.now(UTC).isoformat()
+                row = db.execute(
+                    'SELECT id, type, text, source, origin, created_at, updated_at, usage_count FROM records WHERE id = ?',
+                    (record_id,),
+                ).fetchone()
+                if row is None:
+                    raise RecordNotFoundError(f'No record {record_id}.')
+                before = MemoryRecord(*row)
+                after = None
+                db.execute('DELETE FROM records WHERE id = ?', (record_id,))
+                db.execute(
+                    'INSERT INTO changes (at, record_id, action, before, after, why, by)'
+                    ' VALUES (?, ?, ?, ?, NULL, ?, ?)',
+                    (now, record_id, 'delete', json.dumps(asdict(before)), why, by),
+                )
+        return MemoryChange(
+            at=now,
+            record_id=record_id,
+            action='delete',
+            before=before,
+            after=after,
+            why=why,
+            by=by
+        )
+
     def changes(self) -> list[MemoryChange]:
         """The change log, in the order the changes happened."""
         rows = self._read(
@@ -198,8 +270,11 @@ class MemoryStore:
                     'UPDATE records SET usage_count = usage_count + 1 WHERE id = ?',
                     [(i,) for i in ids],
                 )
-        by_id = {record.id: record for record in self.records()}
-        return [by_id[i] for i in ids]
+                rows = db.execute(
+                    'SELECT id, type, text, source, origin, created_at, updated_at, usage_count FROM records'
+                ).fetchall()
+        by_id = {row[0]: MemoryRecord(*row) for row in rows}
+        return [by_id[i] for i in ids if i in by_id]
 
     def _read(self, sql: str) -> list[Any]:
         """The rows `sql` selects, or none if the store isn't made yet."""
