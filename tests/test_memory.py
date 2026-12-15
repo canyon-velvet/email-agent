@@ -251,24 +251,33 @@ def test_an_update_needs_text(text, tmp_path):
     assert len(store.changes()) == 1
 
 
-def test_a_search_returns_its_results_as_it_counted_them(tmp_path, monkeypatch):
-    # Here another process (`memory delete` during a triage run) deletes the result just
-    # after the search has counted it, as the search would read its results back. Read
-    # in the same transaction that counts them, the results can't miss a record.
-    store = MemoryStore(tmp_path / 'memory.db')
-    record = add_rule(store)
-    records = MemoryStore.records
+def test_a_record_deleted_while_a_search_runs_is_left_out_of_its_results(tmp_path, monkeypatch):
+    # Another process (`memory delete` during a triage run) deletes a record the search
+    # has ranked, before the search counts it. Every store call opens its own
+    # connection, so the delete is slipped in there, as the search ends its ranking read.
+    path = tmp_path / 'memory.db'
+    gone = add_rule(MemoryStore(path))
+    kept = add_rule(MemoryStore(path), 'Archive newsletters from Acme, unless urgent.')
+    connect = sqlite3.connect
+    deleted: list[int] = []
 
-    def deleted_first(self: MemoryStore) -> list[MemoryRecord]:
-        monkeypatch.setattr(MemoryStore, 'records', records)  # only once
-        MemoryStore(tmp_path / 'memory.db').delete(record.id, why='Revoked.', by='elsewhere')
-        return records(self)
+    class DeletedAfterRanking(sqlite3.Connection):
+        def commit(self) -> None:
+            super().commit()
+            if not deleted:
+                deleted.append(gone.id)
+                MemoryStore(path).delete(gone.id, why='Revoked.', by='memory delete')
 
-    monkeypatch.setattr(MemoryStore, 'records', deleted_first)
+    monkeypatch.setattr(
+        sqlite3,
+        'connect',
+        lambda *args, **kwargs: connect(*args, **kwargs, factory=DeletedAfterRanking),
+    )
 
-    found = store.search('Acme', limit=5)
+    found = MemoryStore(path).search('Acme newsletters', limit=5)
 
-    assert [(r.id, r.usage_count) for r in found] == [(record.id, 1)]
+    assert deleted, 'no delete was slipped in: the search no longer commits after ranking'
+    assert [(r.id, r.usage_count) for r in found] == [(kept.id, 1)]
 
 
 def test_the_example_config_keeps_memory_in_a_git_ignored_folder():
