@@ -53,14 +53,17 @@ When the right action for a message is your choice and the message doesn't make 
 
 ## Memory
 
-Memory keeps rules between runs, in one SQLite file: `memory.path` in the config. The example config keeps it in `memory_db/`, which git ignores, since memory can hold what your mail says. The file is created on the first write. Add a rule in your own words, and list what memory holds:
+Memory keeps rules between runs, in one SQLite file: `memory.path` in the config. The example config keeps it in `memory_db/`, which git ignores, since memory can hold what your mail says. The file is created on the first write. Add a rule in your own words, list what memory holds, correct or delete a record by its ID, and see every change:
 
 ```sh
 uv run email-agent memory add "Archive newsletters from Acme once they are read." --config examples/config.toml
 uv run email-agent memory list --config examples/config.toml
+uv run email-agent memory edit 1 "Archive newsletters from Acme, unless they mention invoices." --config examples/config.toml
+uv run email-agent memory delete 1 --config examples/config.toml
+uv run email-agent memory log --config examples/config.toml
 ```
 
-`memory add` prints the new rule's ID. `memory list` shows each record's ID, type (`rule` or `fact`), source (`user_direct` for what you typed or answered, `email_derived` for what the agent read in mail), and text. Every change also goes into a change log in the same file: when, the record before and after, why, and by whom.
+`memory add` prints the new rule's ID. `memory list` shows each record's ID, type (`rule` or `fact`), source (`user_direct` for what you typed or answered, `email_derived` for what the agent read in mail), and text. `memory edit` replaces a record's text and `memory delete` removes it; both print what the record said, and an ID that isn't in memory changes nothing. An edit keeps the record's ID, type, source and origin, and a deleted record's ID is never used again. Every change goes into a change log in the same file, and `memory log` shows it newest first: when, what changed, by whom (a command, or the run that learned it), why, and the record's text before and after.
 
 Triage searches memory before acting on each message, follows a rule that matches, and asks you only when memory has no answer. A search matches records by keyword (any of its words, ignoring case and word endings, such as "newsletter" and "newsletters"), best match first, up to `memory.search_limit` records (default 5). If a search returns anything that came from real email, the rest of that run stays on the local model, or stops if none is configured: nothing from real email goes to the cloud.
 

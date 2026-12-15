@@ -5,6 +5,7 @@ import re
 import sys
 import textwrap
 import unicodedata
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from importlib import metadata
 from pathlib import Path
@@ -14,7 +15,12 @@ import typer
 
 from email_agent.config import ConfigError, load_config, make_model_client, open_mailbox
 from email_agent.mail import FixtureProvider, MailProvider, MessageNotFoundError
-from email_agent.memory import MemoryStore, NotAMemoryStoreError
+from email_agent.memory import (
+    MemoryChange,
+    MemoryStore,
+    NotAMemoryStoreError,
+    RecordNotFoundError,
+)
 from email_agent.memory_writer import learn_rules
 from email_agent.model import ModelError
 from email_agent.router import ModelRouter, RoutingError
@@ -203,7 +209,10 @@ def trace_prune(
         _echo(f'Deleted {len(runs)} {noun}.')
 
 
-memory_app = typer.Typer(no_args_is_help=True, help="Add to or list the agent's memory.")
+memory_app = typer.Typer(
+    no_args_is_help=True,
+    help='Add, list, edit or delete what the agent remembers, and show its change log.',
+)
 app.add_typer(memory_app, name='memory')
 
 
@@ -265,6 +274,99 @@ def memory_list(
         if rest:
             # Indented, so a record's text can't pose as another record.
             _echo(rest, indent='    ')
+
+
+def _echo_field(label: str, text: str) -> None:
+    """Print `label: text` under a heading. A text's later lines go deeper, so none can
+    pose as another field or heading."""
+    first, _, rest = text.partition('\n')
+    _echo(f'{label}: {first}', indent='    ')
+    if rest:
+        _echo(rest, indent='        ')
+
+
+def _change_record(record_id: int, change: Callable[[], MemoryChange]) -> MemoryChange:
+    """Make one change to a record, or exit with a short error."""
+    try:
+        return change()
+    except NotAMemoryStoreError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(code=1) from None
+    except RecordNotFoundError:
+        typer.echo(f'No record {record_id}.', err=True)
+        raise typer.Exit(code=1) from None
+
+
+@memory_app.command('edit')
+def memory_edit(
+    record_id: Annotated[int, typer.Argument(help="The record's ID, as memory list shows it.")],
+    text: Annotated[str, typer.Argument(help='Its new text.')],
+    config_path: Annotated[
+        Path,
+        typer.Option('--config', help='The run config: where memory is kept.'),
+    ],
+) -> None:
+    """Replace a record's text, and print it before and after."""
+    if not text.strip():
+        raise typer.BadParameter('a record needs some text.', param_hint="'TEXT'")
+    store = _open_memory(config_path)
+    change = _change_record(
+        record_id,
+        lambda: store.update(
+            record_id, text=text.strip(), why='Edited with memory edit.', by='memory edit'
+        ),
+    )
+    assert change.before is not None and change.after is not None
+    _echo(f'Edited {change.before.type} {record_id}.')
+    _echo_field('before', change.before.text)
+    _echo_field('after', change.after.text)
+
+
+@memory_app.command('delete')
+def memory_delete(
+    record_id: Annotated[int, typer.Argument(help="The record's ID, as memory list shows it.")],
+    config_path: Annotated[
+        Path,
+        typer.Option('--config', help='The run config: where memory is kept.'),
+    ],
+) -> None:
+    """Delete a record, and print what it said."""
+    store = _open_memory(config_path)
+    change = _change_record(
+        record_id,
+        lambda: store.delete(record_id, why='Deleted with memory delete.', by='memory delete'),
+    )
+    assert change.before is not None
+    _echo(f'Deleted {change.before.type} {record_id}.')
+    _echo_field('before', change.before.text)
+
+
+@memory_app.command('log')
+def memory_log(
+    config_path: Annotated[
+        Path,
+        typer.Option('--config', help='The run config: where memory is kept.'),
+    ],
+) -> None:
+    """Show every change to memory, newest first: when, what, by whom, why, and the
+    record's text before and after."""
+    store = _open_memory(config_path)
+    try:
+        changes = store.changes()
+    except NotAMemoryStoreError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(code=1) from None
+    if not changes:
+        _echo('No changes.')
+    for change in reversed(changes):
+        record = change.after or change.before
+        assert record is not None  # a change has a record before it, after it, or both
+        _echo(f'{change.at}  {change.action} {record.type} {change.record_id}  by {change.by}')
+        _echo_field('why', change.why)
+        if change.before is not None:
+            _echo_field('before', change.before.text)
+        if change.after is not None:
+            _echo_field('after', change.after.text)
 
 
 def _stdin_is_terminal() -> bool:
