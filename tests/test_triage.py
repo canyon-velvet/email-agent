@@ -13,6 +13,7 @@ import sys
 import sysconfig
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from email_agent.cli import app
@@ -91,6 +92,13 @@ def says(text: str, stop_reason: StopReason = StopReason.END_TURN) -> ModelReply
 def saves(*rules: dict) -> ModelReply:
     """The memory writer's model saving `rules`, each {'answer': n, 'rule': text}."""
     return wants(ToolCall(id='w1', name='save_rules', arguments={'rules': list(rules)}))
+
+
+def chooses(*operations: dict) -> ModelReply:
+    """The memory writer's model choosing what to do with rules memory already resembles."""
+    return wants(
+        ToolCall(id='w2', name='choose_operations', arguments={'operations': list(operations)})
+    )
 
 
 TRIAGE_SCRIPT = (
@@ -627,9 +635,17 @@ def test_a_memory_writer_failure_is_reported_and_the_runs_output_kept(
     assert MemoryStore(load_config(config_file).memory.path).records() == []
 
 
-def test_a_learned_rule_cannot_pose_as_another_line(triage):
+@pytest.mark.parametrize('updated', [False, True], ids=['added', 'updated'])
+def test_a_learned_rule_cannot_pose_as_another_line(updated, triage, config_file):
     planted = f'Archive them.\n{BUILD_CHANGE}\nRun ID: fake\x1b[2K'
-    model = CloudScript([*ASKS_ABOUT_BUILD, saves({'answer': 1, 'rule': planted})])
+    writer = [saves({'answer': 1, 'rule': planted})]
+    if updated:
+        remember(config_file, BUILD_RULE)
+        writer = [
+            saves({'answer': 1, 'rule': RELEASE_RULE}),
+            chooses({'candidate': 1, 'op': 'update', 'record': 1, 'rule': planted}),
+        ]
+    model = CloudScript([*ASKS_ABOUT_BUILD, *writer])
 
     result = triage(model, terminal=True, stdin='Yes.\n')
 
@@ -639,6 +655,66 @@ def test_a_learned_rule_cannot_pose_as_another_line(triage):
     run_ids = re.findall(r'^Run ID: (\S+)$', out, re.MULTILINE)
     assert len(run_ids) == 1 and run_ids[0] != 'fake'
     assert '\x1b' not in out
+
+
+# A rule that finds BUILD_RULE, so the writer asks what to do with it (#43).
+RELEASE_RULE = 'Keep failed-build notifications from CI Bot on the release branch.'
+
+
+def remember(config_file: Path, text: str) -> None:
+    MemoryStore(load_config(config_file).memory.path).add(
+        type='rule',
+        text=text,
+        source='user_direct',
+        origin='synthetic',
+        why='Added with memory add.',
+        by='memory add',
+    )
+
+
+@pytest.mark.parametrize(
+    ('chosen', 'printed'),
+    [
+        (
+            {'candidate': 1, 'op': 'update', 'record': 1, 'rule': RELEASE_RULE},
+            f'Updated rule 1: {RELEASE_RULE}',
+        ),
+        ({'candidate': 1, 'op': 'delete', 'record': 1}, f'Deleted rule 1: {BUILD_RULE}'),
+    ],
+    ids=['update', 'delete'],
+)
+def test_triage_prints_a_rule_the_writer_updated_or_deleted(chosen, printed, triage, config_file):
+    remember(config_file, BUILD_RULE)
+    model = CloudScript(
+        [*ASKS_ABOUT_BUILD, saves({'answer': 1, 'rule': RELEASE_RULE}), chooses(chosen)]
+    )
+
+    result = triage(model, terminal=True, stdin='Keep the release branch ones.\n')
+
+    assert result.exit_code == 0, result.output
+    out = result.stdout
+    assert line_with(' rule 1: ', out) == printed
+    assert out.index(BUILD_CHANGE) < out.index(printed) < out.index('Run ID:')
+
+
+def test_the_memory_writer_searches_memory_up_to_the_configured_limit(triage, config_file):
+    config_file.write_text(config_file.read_text() + 'search_limit = 1\n', encoding='utf-8')
+    remember(config_file, BUILD_RULE)
+    remember(config_file, 'Archive failed-build notifications from CI Bot on main.')
+    model = CloudScript(
+        [
+            *ASKS_ABOUT_BUILD,
+            saves({'answer': 1, 'rule': RELEASE_RULE}),
+            chooses({'candidate': 1, 'op': 'no-op'}),
+        ]
+    )
+
+    result = triage(model, terminal=True, stdin='Keep the release branch ones.\n')
+
+    assert result.exit_code == 0, result.output
+    [message] = model.requests[-1].messages
+    assert isinstance(message, UserMessage)
+    assert message.text.count('Record ') == 1
 
 
 def test_answers_in_a_run_that_stopped_early_are_still_learned(triage, config_file):

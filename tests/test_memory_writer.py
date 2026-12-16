@@ -1,4 +1,5 @@
-"""The memory writer: after a triage run, the user's answers become rules (#42).
+"""The memory writer: after a triage run, the user's answers become rules (#42), and
+change or withdraw the rules memory already holds (#43).
 
 Tested at its seam: a real triage run, with a scripted model and user, makes the
 trace; then the writer runs on that trace with its own scripted model. What matters is
@@ -14,7 +15,7 @@ import pytest
 
 from email_agent.mail import FixtureProvider
 from email_agent.mail.mail_provider import DataOrigin
-from email_agent.memory import MemoryRecord, MemoryStore
+from email_agent.memory import MemoryChange, MemoryRecord, MemoryStore
 from email_agent.memory_writer import learn_rules
 from email_agent.model import (
     AssistantMessage,
@@ -25,7 +26,13 @@ from email_agent.model import (
     Usage,
     UserMessage,
 )
-from email_agent.prompts import MEMORY_WRITER_ANSWER, MEMORY_WRITER_PROMPT
+from email_agent.prompts import (
+    MEMORY_RECONCILE_CANDIDATE,
+    MEMORY_RECONCILE_PROMPT,
+    MEMORY_RECONCILE_RECORD,
+    MEMORY_WRITER_ANSWER,
+    MEMORY_WRITER_PROMPT,
+)
 from email_agent.router import Destination, ModelRouter, RoutingError
 from email_agent.trace import Trace, TraceEvent, read_trace, start_run
 from email_agent.triage import run_triage
@@ -38,6 +45,8 @@ ASK_LUNCH = 'Reply to lunch invitations from Alice yourself, or leave them for y
 ASK_BUILD = 'Archive failed-build notifications from CI, or keep them in the inbox?'
 ARCHIVE = 'Archive them once read.'
 RULE = 'Archive failed-build notifications from CI Bot once read.'
+# Shares no word with RULE, so neither one's search finds the other.
+LUNCH_RULE = "Leave Alice Chen's lunch invitations for the user to answer."
 
 
 # --- making a run's trace, then running the writer on it ---
@@ -98,12 +107,25 @@ def saves(*rules: dict[str, Any]) -> ModelReply:
     return wants(ToolCall(id='w1', name='save_rules', arguments={'rules': list(rules)}))
 
 
+def operation(candidate: Any, op: str, **fields: Any) -> dict[str, Any]:
+    return {'candidate': candidate, 'op': op, **fields}
+
+
+def chooses(*operations: dict[str, Any]) -> ModelReply:
+    """The writer's model calling choose_operations with `operations`."""
+    return wants(
+        ToolCall(id='w2', name='choose_operations', arguments={'operations': list(operations)})
+    )
+
+
 def learn(
     trace: Trace, events: list[TraceEvent], memory: MemoryStore, *replies: ModelReply
-) -> tuple[list[MemoryRecord], ScriptedModelClient]:
+) -> tuple[list[MemoryChange], ScriptedModelClient]:
     """Run the writer with a cloud model that replies with `replies`."""
     writer = ScriptedModelClient(replies)
-    learned = learn_rules(events, router=ModelRouter({'cloud': writer}), memory=memory, trace=trace)
+    learned = learn_rules(
+        events, router=ModelRouter({'cloud': writer}), memory=memory, trace=trace, search_limit=5
+    )
     return learned, writer
 
 
@@ -181,7 +203,7 @@ def test_a_message_the_run_did_not_fetch_is_sent_as_unknown(tmp_path):
             )
         ),
     )
-    assert [r.origin for r in learned] == ['synthetic']
+    assert [r.origin for r in memory.records()] == ['synthetic']
 
 
 @pytest.mark.parametrize(
@@ -213,7 +235,7 @@ def test_an_answer_becomes_a_user_direct_rule_from_the_runs_mail(tmp_path):
     learned, _ = learn(trace, events, memory, saves(rule(1, f'  {RULE}\n')))
 
     [record] = memory.records()
-    assert learned == [record]
+    assert learned == memory.changes()
     assert (record.type, record.text, record.source) == ('rule', RULE, 'user_direct')
     assert record.origin == 'synthetic'  # the fixture mailbox's: where the answer was given
 
@@ -222,12 +244,11 @@ def test_several_answers_each_become_their_own_rule(tmp_path):
     trace, events, memory = triage_run(
         tmp_path, [(LUNCH, ASK_LUNCH), (BUILD, ASK_BUILD)], ['Leave them for me.', ARCHIVE]
     )
-    lunch_rule = 'Leave lunch invitations from Alice Chen for the user to answer.'
 
-    learned, _ = learn(trace, events, memory, saves(rule(2, RULE), rule(1, lunch_rule)))
+    learned, _ = learn(trace, events, memory, saves(rule(2, RULE), rule(1, LUNCH_RULE)))
 
-    assert [r.text for r in learned] == [RULE, lunch_rule]
-    assert [r.text for r in memory.records()] == [RULE, lunch_rule]
+    assert learned == memory.changes()
+    assert [r.text for r in memory.records()] == [RULE, LUNCH_RULE]
     whys = [change.why for change in memory.changes()]
     assert ARCHIVE in whys[0] and 'Leave them for me.' in whys[1]  # each cites its own
 
@@ -244,9 +265,11 @@ def test_an_answer_may_give_no_rule(tmp_path):
 def test_each_rule_is_logged_in_the_change_log_and_the_trace_with_its_answer(tmp_path):
     trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
 
-    [record], _ = learn(trace, events, memory, saves(rule(1, RULE)))
+    learned, _ = learn(trace, events, memory, saves(rule(1, RULE)))
 
+    [record] = memory.records()
     [change] = memory.changes()
+    assert learned == [change]
     assert (change.action, change.record_id, change.before, change.after) == (
         'add',
         record.id,
@@ -258,7 +281,9 @@ def test_each_rule_is_logged_in_the_change_log_and_the_trace_with_its_answer(tmp
     assert added_events(tmp_path, trace, events, 'memory_op') == [
         {
             'op': 'add',
-            'record': asdict(record),
+            'rule': RULE,
+            'before': None,
+            'after': asdict(record),
             'answer': {'number': 1, 'question': ASK_BUILD, 'text': ARCHIVE},
         }
     ]
@@ -327,7 +352,7 @@ def test_a_rule_that_cites_no_answer_of_the_run_is_rejected_and_logged(cited, tm
 
     learned, _ = learn(trace, events, memory, saves(rule(1, RULE), planted))
 
-    assert [r.text for r in learned] == [RULE]  # the rest of the output still counts
+    assert learned == memory.changes()  # the rest of the output still counts
     assert [r.text for r in memory.records()] == [RULE]
     [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
     assert rejected['rule'] == planted and rejected['reason']
@@ -350,7 +375,7 @@ def test_the_writers_request_is_routed_by_where_the_answers_came_from(
     trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE], origin=origin)
     writers = {d: ScriptedModelClient([saves(rule(1, RULE))]) for d in models}
 
-    learn_rules(events, router=ModelRouter(writers), memory=memory, trace=trace)
+    learn_rules(events, router=ModelRouter(writers), memory=memory, trace=trace, search_limit=5)
 
     assert {d: len(w.requests) for d, w in writers.items()} == {d: int(d == used) for d in models}
     [request] = added_events(tmp_path, trace, events, 'model_request')
@@ -364,8 +389,9 @@ def test_a_run_that_found_real_email_in_memory_sends_its_answers_only_to_a_local
     tmp_path,
 ):
     # Fixture mail, but memory holds a fact read in real email. Once the agent has found
-    # it, any question it asks may quote it: the writer's request, and the rules it
-    # learns, are as sensitive as anything the run read.
+    # it, any question it asks may quote it: the writer's requests, and the rules it
+    # learns, are as sensitive as anything the run read. The fact shares a word with the
+    # rule, so it is shown in a second call, which goes local too.
     MemoryStore(tmp_path / 'memory.db').add(
         type='fact',
         text='CI failures on main page the on-call team.',
@@ -378,14 +404,15 @@ def test_a_run_that_found_real_email_in_memory_sends_its_answers_only_to_a_local
         tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE], search='CI failures'
     )
     writers: dict[Destination, ScriptedModelClient] = {
-        d: ScriptedModelClient([saves(rule(1, RULE))]) for d in ('cloud', 'local')
+        d: ScriptedModelClient([saves(rule(1, RULE)), chooses(operation(1, 'add'))])
+        for d in ('cloud', 'local')
     }
 
-    learn_rules(events, router=ModelRouter(writers), memory=memory, trace=trace)
+    learn_rules(events, router=ModelRouter(writers), memory=memory, trace=trace, search_limit=5)
 
-    assert (len(writers['cloud'].requests), len(writers['local'].requests)) == (0, 1)
-    [request] = added_events(tmp_path, trace, events, 'model_request')
-    assert request['tag'] == 'email_content'
+    assert (len(writers['cloud'].requests), len(writers['local'].requests)) == (0, 2)
+    requests = added_events(tmp_path, trace, events, 'model_request')
+    assert [r['tag'] for r in requests] == ['email_content', 'email_content']
     [_, learned] = memory.records()
     assert (learned.text, learned.origin) == (RULE, 'email_content')
 
@@ -397,7 +424,355 @@ def test_answers_about_real_email_never_reach_a_cloud_only_writer(tmp_path):
     cloud = ScriptedModelClient([saves(rule(1, RULE))])
 
     with pytest.raises(RoutingError):
-        learn_rules(events, router=ModelRouter({'cloud': cloud}), memory=memory, trace=trace)
+        learn_rules(
+            events, router=ModelRouter({'cloud': cloud}), memory=memory, trace=trace, search_limit=5
+        )
 
     assert cloud.requests == []
     assert memory.records() == []
+
+
+# --- reconciling with what memory holds (#43) ---
+
+# A rule memory already holds: RULE refines it, STOP withdraws it, and both find it.
+OLD = 'Archive failed-build notifications from CI Bot.'
+MERGED = 'Archive failed-build notifications from CI Bot once read, unless on the release branch.'
+STOP = 'Stop archiving failed-build notifications from CI Bot.'
+# Shares no word with RULE, STOP or LUNCH_RULE: no search of theirs finds it.
+MANAGER = 'Star mail sent by my manager.'
+# Finds MANAGER, and nothing else here.
+MANAGER_READ = 'Star mail sent by my manager, and mark it read.'
+
+
+def remember(tmp_path: Path, text: str, origin: DataOrigin = 'synthetic') -> MemoryRecord:
+    """A rule the user added with `memory add` before the run."""
+    return MemoryStore(tmp_path / 'memory.db').add(
+        type='rule',
+        text=text,
+        source='user_direct',
+        origin=origin,
+        why='Added with memory add.',
+        by='memory add',
+    )
+
+
+def test_a_rule_whose_search_finds_nothing_is_added_without_a_second_call(tmp_path):
+    remember(tmp_path, MANAGER)
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+
+    learned, writer = learn(trace, events, memory, saves(rule(1, RULE)))
+
+    assert len(writer.requests) == 1
+    assert [r.text for r in memory.records()] == [MANAGER, RULE]
+    assert learned == memory.changes()[1:]
+
+
+def test_each_rule_is_sent_with_the_records_its_search_found(tmp_path):
+    old, manager = remember(tmp_path, OLD), remember(tmp_path, MANAGER)
+    trace, events, memory = triage_run(
+        tmp_path, [(LUNCH, ASK_LUNCH), (BUILD, ASK_BUILD)], ['Leave them for me.', ARCHIVE]
+    )
+
+    learned, writer = learn(
+        trace,
+        events,
+        memory,
+        saves(rule(1, LUNCH_RULE), rule(2, RULE), rule(1, MANAGER_READ)),
+        chooses(operation(1, 'no-op'), operation(2, 'no-op')),
+    )
+
+    _, request = writer.requests
+    assert request.system == MEMORY_RECONCILE_PROMPT
+    assert [tool.name for tool in request.tools] == ['choose_operations']
+    # LUNCH_RULE found nothing, so it was added straight away and isn't a candidate.
+    assert request.messages == (
+        UserMessage(
+            MEMORY_RECONCILE_CANDIDATE.format(
+                number=1, rule=RULE, records=MEMORY_RECONCILE_RECORD.format(id=old.id, text=OLD)
+            )
+            + '\n\n'
+            + MEMORY_RECONCILE_CANDIDATE.format(
+                number=2,
+                rule=MANAGER_READ,
+                records=MEMORY_RECONCILE_RECORD.format(id=manager.id, text=MANAGER),
+            )
+        ),
+    )
+    assert [c.after.text for c in learned if c.after] == [LUNCH_RULE]
+
+
+def test_a_search_shows_at_most_the_search_limit(tmp_path):
+    remember(tmp_path, OLD)
+    remember(tmp_path, 'Archive failed-build notifications from CI Bot on main.')
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+    writer = ScriptedModelClient([saves(rule(1, RULE)), chooses(operation(1, 'no-op'))])
+
+    learn_rules(
+        events, router=ModelRouter({'cloud': writer}), memory=memory, trace=trace, search_limit=1
+    )
+
+    [message] = writer.requests[1].messages
+    assert isinstance(message, UserMessage)
+    assert message.text.count('Record ') == 1
+
+
+def test_a_refinement_updates_the_rule_in_place(tmp_path):
+    remember(tmp_path, MANAGER)  # so OLD's ID isn't 1, the candidate's number
+    old = remember(tmp_path, OLD)
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+
+    learned, _ = learn(
+        trace,
+        events,
+        memory,
+        saves(rule(1, RULE)),
+        chooses(operation(1, 'update', record=old.id, rule=MERGED)),
+    )
+
+    _, record = memory.records()
+    assert (record.id, record.created_at, record.text) == (old.id, old.created_at, MERGED)
+    assert (record.type, record.source) == ('rule', 'user_direct')
+    change = memory.changes()[-1]
+    assert learned == [change]
+    assert (change.action, change.after) == ('update', record)
+    assert change.before is not None and change.before.text == OLD
+    assert ARCHIVE in change.why and trace.run_id in change.by
+    assert added_events(tmp_path, trace, events, 'memory_op') == [
+        {
+            'op': 'update',
+            'rule': RULE,
+            'before': asdict(change.before),
+            'after': asdict(record),
+            'answer': {'number': 1, 'question': ASK_BUILD, 'text': ARCHIVE},
+        }
+    ]
+
+
+def test_a_withdrawal_deletes_the_rule(tmp_path):
+    remember(tmp_path, MANAGER)  # so OLD's ID isn't 1, the candidate's number
+    old = remember(tmp_path, OLD)
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], ['Stop archiving those.'])
+
+    learned, _ = learn(
+        trace,
+        events,
+        memory,
+        saves(rule(1, STOP)),
+        chooses(operation(1, 'delete', record=old.id)),
+    )
+
+    assert [r.text for r in memory.records()] == [MANAGER]
+    change = memory.changes()[-1]
+    assert learned == [change]
+    assert (change.action, change.record_id, change.after) == ('delete', old.id, None)
+    assert change.before is not None and change.before.text == OLD
+    assert 'Stop archiving those.' in change.why and trace.run_id in change.by
+    [op] = added_events(tmp_path, trace, events, 'memory_op')
+    assert (op['op'], op['rule'], op['before'], op['after']) == (
+        'delete',
+        STOP,
+        asdict(change.before),
+        None,
+    )
+
+
+def test_a_rule_memory_already_holds_changes_nothing(tmp_path):
+    old = remember(tmp_path, RULE)
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+
+    learned, _ = learn(trace, events, memory, saves(rule(1, RULE)), chooses(operation(1, 'no-op')))
+
+    assert learned == []
+    [record] = memory.records()
+    assert (record.text, record.updated_at) == (RULE, old.updated_at)
+    assert len(memory.changes()) == 1  # only the add before the run
+    assert added_events(tmp_path, trace, events, 'memory_op') == [
+        {
+            'op': 'no-op',
+            'rule': RULE,
+            'before': None,
+            'after': None,
+            'answer': {'number': 1, 'question': ASK_BUILD, 'text': ARCHIVE},
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    'chosen',
+    [
+        operation(1, 'update', rule=MERGED),
+        operation(1, 'update', record=2, rule=MERGED),  # shown with candidate 2 only
+        operation(1, 'update', record=1),
+        operation(1, 'delete'),
+        operation(1, 'delete', record=2),
+        operation(1, 'delete', record=99),
+        operation(3, 'add'),
+        operation(0, 'delete', record=2),  # as pending[-1] would be: candidate 2's record
+        operation(-1, 'delete', record=1),  # as pending[-2] would be: candidate 1's record
+    ],
+    ids=[
+        'update-names-no-record',
+        'update-a-record-not-shown',
+        'update-without-new-text',
+        'delete-names-no-record',
+        'delete-a-record-not-shown',
+        'delete-no-such-record',
+        'no-such-candidate',
+        'candidate-zero',
+        'candidate-minus-one',
+    ],
+)
+def test_an_operation_the_code_does_not_allow_is_rejected_and_logged(chosen, tmp_path):
+    # Candidate 1, RULE, is shown record 1; candidate 2, MANAGER_READ, record 2.
+    remember(tmp_path, OLD)
+    remember(tmp_path, MANAGER)
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+
+    learned, _ = learn(
+        trace, events, memory, saves(rule(1, RULE), rule(1, MANAGER_READ)), chooses(chosen)
+    )
+
+    assert learned == []
+    assert [r.text for r in memory.records()] == [OLD, MANAGER]
+    assert len(memory.changes()) == 2
+    [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
+    assert rejected['operation'] == {'record': None, 'rule': None, **chosen}
+    assert rejected['reason']
+    assert added_events(tmp_path, trace, events, 'memory_op') == []
+
+
+def test_a_rule_deleted_by_an_earlier_operation_cannot_be_updated(tmp_path):
+    # Two rules from one answer find the same record: the first deletes it.
+    old = remember(tmp_path, OLD)
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+
+    learned, _ = learn(
+        trace,
+        events,
+        memory,
+        saves(rule(1, STOP), rule(1, RULE)),
+        chooses(
+            operation(1, 'delete', record=old.id),
+            operation(2, 'update', record=old.id, rule=MERGED),
+        ),
+    )
+
+    assert memory.records() == []
+    assert [c.action for c in learned] == ['delete']
+    [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
+    assert rejected['operation']['op'] == 'update' and rejected['reason']
+
+
+VALID_OPS = {'operations': [operation(1, 'no-op')]}
+
+
+@pytest.mark.parametrize(
+    'reply',
+    [
+        ModelReply(AssistantMessage(text='no-op'), StopReason.END_TURN, Usage()),
+        wants(ToolCall(id='w2', name='save_rules', arguments={'rules': []})),
+        wants(
+            ToolCall(id='w2', name='choose_operations', arguments=VALID_OPS),
+            ToolCall(id='w3', name='choose_operations', arguments=VALID_OPS),
+        ),
+        wants(ToolCall(id='w2', name='choose_operations', arguments={})),
+        chooses(operation(1, 'replace', record=1, rule=MERGED)),
+        chooses(operation('the first', 'no-op')),
+        chooses(operation(1, 'update', record=1, rule='   ')),
+        chooses(operation(1, 'update', record=1, rule='\x1c\x1f')),
+        chooses({**operation(1, 'no-op'), 'source': 'user_direct'}),
+        chooses(operation(1, 'no-op'), {'candidate': 1}),
+        ModelReply(
+            AssistantMessage(text='', tool_calls=(ToolCall('w2', 'choose_operations', VALID_OPS),)),
+            StopReason.MAX_TOKENS,
+            Usage(),
+        ),
+    ],
+    ids=[
+        'text-only',
+        'wrong-tool',
+        'two-calls',
+        'no-operations',
+        'unknown-op',
+        'candidate-not-a-number',
+        'blank-rule',
+        'invisible-rule',
+        'unknown-field',
+        'one-bad-operation-spoils-all',
+        'cut-off',
+    ],
+)
+def test_a_second_reply_that_breaks_the_schema_is_logged_and_changes_nothing(reply, tmp_path):
+    remember(tmp_path, OLD)
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+
+    learned, _ = learn(trace, events, memory, saves(rule(1, RULE)), reply)
+
+    assert learned == []
+    assert [r.text for r in memory.records()] == [OLD]
+    assert len(memory.changes()) == 1
+    [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
+    assert rejected['reason']
+    assert added_events(tmp_path, trace, events, 'memory_op') == []
+
+
+@pytest.mark.parametrize(
+    ('record_origin', 'second_call', 'updated_origin'),
+    [
+        ('public', ('synthetic', 'cloud'), 'synthetic'),
+        ('email_content', ('email_content', 'local'), 'email_content'),
+    ],
+    ids=['a-typed-rule-takes-the-runs-origin', 'a-rule-from-real-email-stays-local'],
+)
+def test_the_second_call_is_routed_by_the_records_it_shows_too(
+    record_origin, second_call, updated_origin, tmp_path
+):
+    # The run read only fixture mail, so the first call may use the cloud. The second
+    # shows the record, and its new text comes from both: it is as sensitive as either.
+    old = remember(tmp_path, OLD, origin=record_origin)
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+    update = chooses(operation(1, 'update', record=old.id, rule=MERGED))
+    writers: dict[Destination, ScriptedModelClient] = {
+        'cloud': ScriptedModelClient([saves(rule(1, RULE)), update]),
+        'local': ScriptedModelClient([update]),
+    }
+
+    learn_rules(events, router=ModelRouter(writers), memory=memory, trace=trace, search_limit=5)
+
+    requests = added_events(tmp_path, trace, events, 'model_request')
+    assert [(r['tag'], r['destination']) for r in requests] == [('synthetic', 'cloud'), second_call]
+    assert requests[1]['system'] == MEMORY_RECONCILE_PROMPT
+    [record] = memory.records()
+    assert (record.text, record.origin) == (MERGED, updated_origin)
+
+
+def test_a_rule_added_after_the_second_call_takes_the_first_calls_origin(tmp_path):
+    # Its text is the first call's: the record from real email only helped choose to add it.
+    remember(tmp_path, OLD, origin='email_content')
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+    writers: dict[Destination, ScriptedModelClient] = {
+        'cloud': ScriptedModelClient([saves(rule(1, RULE))]),
+        'local': ScriptedModelClient([chooses(operation(1, 'add'))]),
+    }
+
+    learn_rules(events, router=ModelRouter(writers), memory=memory, trace=trace, search_limit=5)
+
+    assert [(r.text, r.origin) for r in memory.records()] == [
+        (OLD, 'email_content'),
+        (RULE, 'synthetic'),
+    ]
+
+
+def test_a_rule_from_real_email_never_reaches_a_cloud_only_writer(tmp_path):
+    remember(tmp_path, OLD, origin='email_content')
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+    cloud = ScriptedModelClient([saves(rule(1, RULE)), chooses(operation(1, 'no-op'))])
+
+    with pytest.raises(RoutingError):
+        learn_rules(
+            events, router=ModelRouter({'cloud': cloud}), memory=memory, trace=trace, search_limit=5
+        )
+
+    assert len(cloud.requests) == 1  # the first call only: the run read fixture mail
+    assert [r.text for r in memory.records()] == [OLD]
+    assert len(memory.changes()) == 1
