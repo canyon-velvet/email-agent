@@ -11,7 +11,7 @@ import json
 import re
 import sqlite3
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -20,6 +20,9 @@ from email_agent.mail.mail_provider import DataOrigin
 
 RecordType = Literal['rule', 'fact']
 Source = Literal['user_direct', 'email_derived']
+
+# A record's columns, in MemoryRecord's field order, so MemoryRecord(*row) builds one.
+COLUMNS = 'id, type, text, source, origin, created_at, updated_at, usage_count'
 
 # Written into the file's header when the store is made, so a file can be recognised as one.
 APPLICATION_ID = 0x454D4147  # any 32-bit number; these bytes spell 'EMAG'
@@ -59,6 +62,10 @@ class NotAMemoryStoreError(Exception):
     """
 
 
+class RecordNotFoundError(Exception):
+    """No record has this ID: none was made with it, or it was deleted."""
+
+
 @dataclass(frozen=True)
 class MemoryRecord:
     """One rule or fact, as it is now.
@@ -82,13 +89,13 @@ class MemoryRecord:
 class MemoryChange:
     """One entry in the change log: a record before and after one change.
 
-    `before` is None for an add. `by` is who made the change: a command, such as
-    'memory add', or a run ID.
+    `before` is None for an add, and `after` for a delete. `by` is who made the change:
+    a command, such as 'memory add', or a run ID.
     """
 
     at: str
     record_id: int
-    action: Literal['add']
+    action: Literal['add', 'update', 'delete']
     before: MemoryRecord | None
     after: MemoryRecord | None
     why: str
@@ -142,11 +149,87 @@ class MemoryStore:
 
     def records(self) -> list[MemoryRecord]:
         """Every record, in the order they were added."""
-        rows = self._read(
-            'SELECT id, type, text, source, origin, created_at, updated_at, usage_count'
-            ' FROM records ORDER BY id'
-        )
+        rows = self._read(f'SELECT {COLUMNS} FROM records ORDER BY id')
         return [MemoryRecord(*row) for row in rows]
+
+    def update(self, record_id: int, *, text: str, why: str, by: str) -> MemoryChange:
+        """Replace a record's text, log the change, and return it.
+
+        The record keeps its ID, type, source, origin, creation time and usage count; its
+        `updated_at` becomes the change's time. Raises ValueError if `text` is blank,
+        RecordNotFoundError if no record has the ID, and NotAMemoryStoreError if the file
+        is something else; none of them writes anything.
+        """
+        if not text.strip():
+            raise ValueError('a memory record needs text')
+        if not self._is_made():
+            raise RecordNotFoundError(f'No record {record_id}.')
+        with closing(sqlite3.connect(self._path)) as db:
+            self._check(db)
+            with db:
+                # Take the write lock before reading, so the record can't change between
+                # the read and the write. Raising inside `with db` rolls it all back.
+                db.execute('BEGIN IMMEDIATE')
+                now = datetime.now(UTC).isoformat()
+                row = db.execute(
+                    f'SELECT {COLUMNS} FROM records WHERE id = ?', (record_id,)
+                ).fetchone()
+                if row is None:
+                    raise RecordNotFoundError(f'No record {record_id}.')
+                before = MemoryRecord(*row)
+                after = replace(before, text=text, updated_at=now)
+                db.execute(
+                    'UPDATE records SET text = ?, updated_at = ? WHERE id = ?',
+                    (text, now, record_id),
+                )
+                db.execute(
+                    'INSERT INTO changes (at, record_id, action, before, after, why, by)'
+                    ' VALUES (?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        now,
+                        record_id,
+                        'update',
+                        json.dumps(asdict(before)),
+                        json.dumps(asdict(after)),
+                        why,
+                        by,
+                    ),
+                )
+        return MemoryChange(
+            at=now, record_id=record_id, action='update', before=before, after=after, why=why, by=by
+        )
+
+    def delete(self, record_id: int, *, why: str, by: str) -> MemoryChange:
+        """Remove a record, log the change, and return it. Its ID is never used again.
+
+        Raises RecordNotFoundError if no record has the ID, and NotAMemoryStoreError if
+        the file is something else; neither writes anything.
+        """
+        if not self._is_made():
+            raise RecordNotFoundError(f'No record {record_id}.')
+        with closing(sqlite3.connect(self._path)) as db:
+            self._check(db)
+            with db:
+                # Take the write lock before reading, so the record can't change between
+                # the read and the write. Raising inside `with db` rolls it all back.
+                db.execute('BEGIN IMMEDIATE')
+                now = datetime.now(UTC).isoformat()
+                row = db.execute(
+                    f'SELECT {COLUMNS} FROM records WHERE id = ?', (record_id,)
+                ).fetchone()
+                if row is None:
+                    raise RecordNotFoundError(f'No record {record_id}.')
+                before = MemoryRecord(*row)
+                after = None
+                db.execute('DELETE FROM records WHERE id = ?', (record_id,))
+                db.execute(
+                    'INSERT INTO changes (at, record_id, action, before, after, why, by)'
+                    ' VALUES (?, ?, ?, ?, NULL, ?, ?)',
+                    (now, record_id, 'delete', json.dumps(asdict(before)), why, by),
+                )
+        return MemoryChange(
+            at=now, record_id=record_id, action='delete', before=before, after=after, why=why, by=by
+        )
 
     def changes(self) -> list[MemoryChange]:
         """The change log, in the order the changes happened."""
@@ -165,8 +248,9 @@ class MemoryStore:
         ranks by BM25: records that match more of the words, and rarer ones, come first.
         Every word is searched as a plain word, so quotes and search operators in the
         query can't break it. Each record returned has its usage count raised, and comes
-        back with the new count. Raising it is not a change to what memory says, so it
-        isn't logged and leaves `updated_at` alone. A query with no words, or a store not
+        back with the new count, read in the same transaction that counted it, so a record
+        deleted meanwhile is left out. Raising it is not a change to what memory says, so
+        it isn't logged and leaves `updated_at` alone. A query with no words, or a store not
         made yet, gives no records; a file that isn't a store raises NotAMemoryStoreError.
         """
         words = re.findall(r'\w+', query)
@@ -198,8 +282,9 @@ class MemoryStore:
                     'UPDATE records SET usage_count = usage_count + 1 WHERE id = ?',
                     [(i,) for i in ids],
                 )
-        by_id = {record.id: record for record in self.records()}
-        return [by_id[i] for i in ids]
+                rows = db.execute(f'SELECT {COLUMNS} FROM records').fetchall()
+        by_id = {row[0]: MemoryRecord(*row) for row in rows}
+        return [by_id[i] for i in ids if i in by_id]
 
     def _read(self, sql: str) -> list[Any]:
         """The rows `sql` selects, or none if the store isn't made yet."""
