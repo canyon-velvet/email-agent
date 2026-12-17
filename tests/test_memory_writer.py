@@ -746,8 +746,9 @@ def test_the_second_call_is_routed_by_the_records_it_shows_too(
     assert (record.text, record.origin) == (MERGED, updated_origin)
 
 
-def test_a_rule_added_after_the_second_call_takes_the_first_calls_origin(tmp_path):
-    # Its text is the first call's: the record from real email only helped choose to add it.
+def test_a_rule_added_after_the_second_call_takes_its_origin(tmp_path):
+    # Every record the writer writes takes the tag of its most recent call. The second
+    # call saw a record from real email, so the rule added after it stays local too.
     remember(tmp_path, OLD, origin='email_content')
     trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
     writers: dict[Destination, ScriptedModelClient] = {
@@ -759,7 +760,7 @@ def test_a_rule_added_after_the_second_call_takes_the_first_calls_origin(tmp_pat
 
     assert [(r.text, r.origin) for r in memory.records()] == [
         (OLD, 'email_content'),
-        (RULE, 'synthetic'),
+        (RULE, 'email_content'),
     ]
 
 
