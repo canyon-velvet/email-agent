@@ -1,18 +1,24 @@
 """The memory writer: after a triage run, the user's answers become rules.
 
-    learn_rules(the run's trace events) -> the rules added
+    learn_rules(the run's trace events) -> every change it made to memory
       find each answered question, and its message's sender and subject
       no answers: no model call
-      ask a model to word each lasting preference as a rule, routed by the most
-        sensitive origin the run read
-      a reply that doesn't fit the schema stores nothing
-      add each rule that cites one of the run's answers; reject and log the rest
+      call 1: ask a model to word each lasting preference as a rule
+      keep each rule that cites one of the run's answers; reject and log the rest
+      search memory for each rule; add at once each one that finds nothing
+      call 2: show each other rule, a candidate, with the records its search found;
+        the model picks add, update or delete one of those records, or no-op
+      apply each operation the code allows; reject and log the rest
+      a reply that doesn't fit its schema changes nothing more
 
 Only the user's answers make rules, and code enforces it, not the prompt: a rule that
-cites no answer of this run is never stored. The model is sent the answers, the
-questions, and each message's sender and subject, not the messages. But the agent wrote
-the questions after reading them, and anything else the run read, so the request is
-routed, and its rules tagged, by the most sensitive origin in the whole run.
+cites no answer of this run is never stored, and an update or delete may only name a
+record shown with its candidate. The model is sent the answers, the questions, and each
+message's sender and subject, not the messages. But the agent wrote the questions after
+reading them, and anything else the run read, so call 1 is routed by the most sensitive
+origin in the whole run, and call 2 by that and the records it shows. Each rule the
+writer writes is tagged like the most recent call: call 1's tag for a rule added at
+once, call 2's for anything written after it.
 """
 
 from collections.abc import Sequence
