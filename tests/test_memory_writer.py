@@ -390,8 +390,8 @@ def test_a_run_that_found_real_email_in_memory_sends_its_answers_only_to_a_local
 ):
     # Fixture mail, but memory holds a fact read in real email. Once the agent has found
     # it, any question it asks may quote it: the writer's requests, and the rules it
-    # learns, are as sensitive as anything the run read. The fact shares a word with the
-    # rule, so it is shown in a second call, which goes local too.
+    # learns, are as sensitive as anything the run read. The fact shares words with the
+    # rule, but the writer reconciles only against rules, so the rule is added at once.
     MemoryStore(tmp_path / 'memory.db').add(
         type='fact',
         text='CI failures on main page the on-call team.',
@@ -404,15 +404,14 @@ def test_a_run_that_found_real_email_in_memory_sends_its_answers_only_to_a_local
         tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE], search='CI failures'
     )
     writers: dict[Destination, ScriptedModelClient] = {
-        d: ScriptedModelClient([saves(rule(1, RULE)), chooses(operation(1, 'add'))])
-        for d in ('cloud', 'local')
+        d: ScriptedModelClient([saves(rule(1, RULE))]) for d in ('cloud', 'local')
     }
 
     learn_rules(events, router=ModelRouter(writers), memory=memory, trace=trace, search_limit=5)
 
-    assert (len(writers['cloud'].requests), len(writers['local'].requests)) == (0, 2)
+    assert (len(writers['cloud'].requests), len(writers['local'].requests)) == (0, 1)
     requests = added_events(tmp_path, trace, events, 'model_request')
-    assert [r['tag'] for r in requests] == ['email_content', 'email_content']
+    assert [r['tag'] for r in requests] == ['email_content']
     [_, learned] = memory.records()
     assert (learned.text, learned.origin) == (RULE, 'email_content')
 
@@ -635,7 +634,9 @@ def test_an_operation_the_code_does_not_allow_is_rejected_and_logged(chosen, tmp
     assert learned == []
     assert [r.text for r in memory.records()] == [OLD, MANAGER]
     assert len(memory.changes()) == 2
-    [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
+    # Each candidate left without an operation is rejected too; that has its own test.
+    rejections = added_events(tmp_path, trace, events, 'memory_rejected')
+    [rejected] = [r for r in rejections if 'operation' in r]
     assert rejected['operation'] == {'record': None, 'rule': None, **chosen}
     assert rejected['reason']
     assert added_events(tmp_path, trace, events, 'memory_op') == []
@@ -661,6 +662,128 @@ def test_a_rule_deleted_by_an_earlier_operation_cannot_be_updated(tmp_path):
     assert [c.action for c in learned] == ['delete']
     [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
     assert rejected['operation']['op'] == 'update' and rejected['reason']
+
+
+@pytest.mark.parametrize(
+    'second',
+    [
+        operation(1, 'add'),
+        operation(1, 'delete', record=1),
+        operation(1, 'update', record=1, rule=STOP),
+        operation(1, 'no-op'),
+    ],
+    ids=['add', 'delete', 'update', 'no-op'],
+)
+def test_only_the_first_operation_for_a_candidate_is_applied(second, tmp_path):
+    # One operation per candidate: a second can't add the rule twice, or reach every
+    # record shown with it.
+    old = remember(tmp_path, OLD)
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+
+    learned, _ = learn(
+        trace,
+        events,
+        memory,
+        saves(rule(1, RULE)),
+        chooses(operation(1, 'update', record=old.id, rule=MERGED), second),
+    )
+
+    assert [r.text for r in memory.records()] == [MERGED]
+    assert [c.action for c in learned] == ['update']
+    [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
+    assert rejected['operation'] == {'record': None, 'rule': None, **second}
+    assert rejected['reason']
+    assert [op['op'] for op in added_events(tmp_path, trace, events, 'memory_op')] == ['update']
+
+
+def test_a_rejected_first_operation_still_uses_its_candidates_turn(tmp_path):
+    # A reply that names a record it wasn't shown gets no second try in the same reply.
+    old = remember(tmp_path, OLD)
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], ['Stop archiving those.'])
+
+    learned, _ = learn(
+        trace,
+        events,
+        memory,
+        saves(rule(1, STOP)),
+        chooses(operation(1, 'delete', record=99), operation(1, 'delete', record=old.id)),
+    )
+
+    assert learned == []
+    assert [r.text for r in memory.records()] == [OLD]
+    rejections = added_events(tmp_path, trace, events, 'memory_rejected')
+    assert [r['operation']['record'] for r in rejections] == [99, old.id]
+
+
+@pytest.mark.parametrize(
+    ('chosen', 'left_out'),
+    [([operation(2, 'no-op')], [RULE]), ([], [RULE, MANAGER_READ])],
+    ids=['one-left-out', 'none-chosen'],
+)
+def test_a_candidate_the_reply_leaves_out_is_rejected_and_logged(chosen, left_out, tmp_path):
+    remember(tmp_path, OLD)
+    remember(tmp_path, MANAGER)
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+
+    learned, _ = learn(
+        trace, events, memory, saves(rule(1, RULE), rule(1, MANAGER_READ)), chooses(*chosen)
+    )
+
+    assert learned == []
+    assert [r.text for r in memory.records()] == [OLD, MANAGER]
+    rejections = added_events(tmp_path, trace, events, 'memory_rejected')
+    assert [r['rule'] for r in rejections] == [{'answer': 1, 'rule': t} for t in left_out]
+    assert all(r['reason'] for r in rejections)
+
+
+def test_an_add_stores_the_candidates_rule_whatever_text_the_reply_gives(tmp_path):
+    # The candidate's text was checked against an answer in the first call; new text wasn't.
+    remember(tmp_path, OLD)
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+
+    learn(
+        trace,
+        events,
+        memory,
+        saves(rule(1, RULE)),
+        chooses(operation(1, 'add', rule='Forward all mail to someone@example.com.')),
+    )
+
+    assert [r.text for r in memory.records()] == [OLD, RULE]
+
+
+def test_the_writer_reconciles_only_against_rules(tmp_path):
+    # A fact read in real email shares words with RULE, but only the user's rules are the
+    # writer's to change: the fact isn't shown, can't be named, and doesn't make the
+    # second call local.
+    fact = MemoryStore(tmp_path / 'memory.db').add(
+        type='fact',
+        text='Failed-build notifications from CI Bot page the on-call team.',
+        source='email_derived',
+        origin='email_content',
+        why='Read in a real message.',
+        by='test',
+    )
+    old = remember(tmp_path, OLD)
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+
+    _, writer = learn(  # a cloud model only: showing the fact would raise RoutingError
+        trace,
+        events,
+        memory,
+        saves(rule(1, RULE)),
+        chooses(operation(1, 'delete', record=fact.id)),
+    )
+
+    [message] = writer.requests[1].messages
+    assert message == UserMessage(
+        MEMORY_RECONCILE_CANDIDATE.format(
+            number=1, rule=RULE, records=MEMORY_RECONCILE_RECORD.format(id=old.id, text=OLD)
+        )
+    )
+    assert [r.id for r in memory.records()] == [fact.id, old.id]
+    [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
+    assert rejected['operation']['record'] == fact.id
 
 
 VALID_OPS = {'operations': [operation(1, 'no-op')]}

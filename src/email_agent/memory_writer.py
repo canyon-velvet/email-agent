@@ -128,9 +128,11 @@ def learn_rules(
     """Turn the answers in a run's trace into rules, and return every change it made.
 
     `trace` is that run's trace: it gets each model request and reply, then a
-    `memory_op` event for each operation and a `memory_rejected` event for each one
-    rejected. Raises RoutingError, before sending anything, if no model in `router`
-    may see what a request holds, and ModelError if a model call fails.
+    `memory_op` event for each operation, and a `memory_rejected` event for each one
+    rejected and each candidate the second reply leaves out. Raises RoutingError, before
+    sending a request, if no model in `router` may see what it holds, and ModelError if
+    a model call fails. If the second call raises, the rules added before it stay in
+    memory and its change log, but aren't returned.
     """
     answers, emails = _read_run(events)
     if not answers:
@@ -157,7 +159,8 @@ def learn_rules(
                 },
             )
             continue
-        found = memory.search(proposal.rule, limit=search_limit)
+        # Only the user's rules are the writer's to change, never facts read in email.
+        found = [r for r in memory.search(proposal.rule, limit=search_limit) if r.type == 'rule']
         if found:
             pending.append((proposal, found, ans))
             continue
@@ -173,11 +176,15 @@ def learn_rules(
     chosen, decision = _ask(router, origins + shown, _reconcile_request(pending), Operations, trace)
     if chosen is None:
         return learned
+    handled: set[int] = set()  # one operation per candidate: its first, even if rejected
     for operation in chosen.operations:
         try:
             # Check before indexing: pending[0 - 1] and pending[-1 - 1] are valid Python.
             if not 1 <= operation.candidate <= len(pending):
                 raise _Rejected(f'No candidate {operation.candidate}.')
+            if operation.candidate in handled:
+                raise _Rejected(f'Candidate {operation.candidate} already has an operation.')
+            handled.add(operation.candidate)
             proposal, found, ans = pending[operation.candidate - 1]
             change = _apply(
                 memory, operation, proposal.rule, found, decision.tag, why=_why(ans), by=by
@@ -188,6 +195,12 @@ def learn_rules(
         _log(trace, operation.op, proposal, ans, change)
         if change is not None:
             learned.append(change)
+    for number, (proposal, _, _) in enumerate(pending, start=1):
+        if number not in handled:
+            trace.append(
+                'memory_rejected',
+                {'reason': f'No operation for candidate {number}.', 'rule': proposal.model_dump()},
+            )
     return learned
 
 

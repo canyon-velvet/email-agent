@@ -157,8 +157,9 @@ class MemoryStore:
     ) -> MemoryChange:
         """Replace a record's text, log the change, and return it.
 
-        The record keeps its ID, type, source, origin, creation time and usage count; its
-        `updated_at` becomes the change's time. Raises ValueError if `text` is blank,
+        The record keeps its ID, type, source, creation time and usage count, and its
+        origin unless `origin` gives a new one; its `updated_at` becomes the change's
+        time. Raises ValueError if `text` is blank,
         RecordNotFoundError if no record has the ID, and NotAMemoryStoreError if the file
         is something else; none of them writes anything.
         """
