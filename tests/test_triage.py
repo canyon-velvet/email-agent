@@ -629,6 +629,7 @@ def test_a_memory_writer_failure_is_reported_and_the_runs_output_kept(
     assert result.exit_code == 1
     assert isinstance(result.exception, SystemExit)  # reported, not a crash
     assert BUILD_CHANGE in result.stdout  # the run's changes were made, and are shown
+    assert 'No rules were learned from your answers' in result.stderr
     assert 'slow down' in result.stderr
     events = read_trace(tmp_path / 'traces', printed_run_id(result.stdout))
     assert events[-1].type == 'model_request'  # the writer's, which failed
@@ -695,6 +696,29 @@ def test_triage_prints_a_rule_the_writer_updated_or_deleted(chosen, printed, tri
     out = result.stdout
     assert line_with(' rule 1: ', out) == printed
     assert out.index(BUILD_CHANGE) < out.index(printed) < out.index('Run ID:')
+
+
+# Shares no word with BUILD_RULE, so its search finds nothing and it's added at once.
+INVOICE_RULE = 'Star invoices.'
+
+
+def test_a_rule_added_before_the_writers_second_call_fails_is_still_shown(triage, config_file):
+    remember(config_file, BUILD_RULE)
+    model = RateLimitedAfter(  # fails on the second call, after INVOICE_RULE is added
+        [
+            *ASKS_ABOUT_BUILD,
+            saves({'answer': 1, 'rule': INVOICE_RULE}, {'answer': 1, 'rule': RELEASE_RULE}),
+        ]
+    )
+
+    result = triage(model, terminal=True, stdin='Star invoices, keep the release branch ones.\n')
+
+    assert result.exit_code == 1
+    assert line_with('Learned', result.stdout) == f'Learned rule 2: {INVOICE_RULE}'
+    assert 'Not every rule from your answers was learned' in result.stderr
+    assert 'slow down' in result.stderr
+    records = MemoryStore(load_config(config_file).memory.path).records()
+    assert [r.text for r in records] == [BUILD_RULE, INVOICE_RULE]
 
 
 def test_the_memory_writer_searches_memory_up_to_the_configured_limit(triage, config_file):
