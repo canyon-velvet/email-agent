@@ -464,12 +464,17 @@ def triage(
             router=ModelRouter({writer.destination: writer}),
             memory=memory,
             trace=trace,
+            search_limit=config.memory.search_limit,
         )
     except (RoutingError, ModelError) as e:
         learned, learning_error = [], e
-    for record in learned:
+    for change in learned:
+        # An added or updated rule is shown as it is now, a deleted one as it was.
+        record = change.before if change.after is None else change.after
+        assert record is not None  # a change has a record before it, after it, or both
         first, _, rest = record.text.partition('\n')
-        _echo(f'Learned rule {record.id}: {first}')
+        verb = {'add': 'Learned', 'update': 'Updated', 'delete': 'Deleted'}[change.action]
+        _echo(f'{verb} rule {change.record_id}: {first}')
         if rest:
             # Indented, so a rule's text can't pose as a change or the run ID.
             _echo(rest, indent='    ')
