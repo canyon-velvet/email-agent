@@ -17,15 +17,22 @@ routed, and its rules tagged, by the most sensitive origin in the whole run.
 
 from collections.abc import Sequence
 from dataclasses import asdict
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 
 from email_agent.agent import as_json
-from email_agent.memory import MemoryRecord, MemoryStore
+from email_agent.mail.mail_provider import DataOrigin
+from email_agent.memory import MemoryChange, MemoryRecord, MemoryStore, RecordNotFoundError
 from email_agent.model import ModelRequest, StopReason, ToolSchema, UserMessage
-from email_agent.prompts import MEMORY_WRITER_ANSWER, MEMORY_WRITER_PROMPT
-from email_agent.router import ModelRouter
+from email_agent.prompts import (
+    MEMORY_RECONCILE_CANDIDATE,
+    MEMORY_RECONCILE_PROMPT,
+    MEMORY_RECONCILE_RECORD,
+    MEMORY_WRITER_ANSWER,
+    MEMORY_WRITER_PROMPT,
+)
+from email_agent.router import ModelRouter, RoutingDecision
 from email_agent.trace import Trace, TraceEvent
 
 
@@ -73,19 +80,118 @@ SAVE_RULES = ToolSchema(
 )
 
 
-def learn_rules(
-    events: Sequence[TraceEvent], *, router: ModelRouter, memory: MemoryStore, trace: Trace
-) -> list[MemoryRecord]:
-    """Turn the answers in a run's trace into rules, and return the rules added.
+class Operation(BaseModel):
+    """What to do with one candidate rule."""
 
-    `trace` is that run's trace: it gets the writer's request and reply, then a
-    `memory_op` event for each rule added and a `memory_rejected` event for each
+    model_config = ConfigDict(extra='forbid')
+
+    candidate: int = Field(description='The number of the candidate, as in "Candidate 2".')
+    op: Literal['add', 'update', 'delete', 'no-op']
+    record: int | None = Field(
+        default=None,
+        description='For update and delete: the number of the record, as in "Record 3".',
+    )
+    rule: Annotated[str, AfterValidator(_has_text)] | None = Field(
+        default=None, description="For update: the record's new text."
+    )
+
+
+class Operations(BaseModel):
+    """The operation chosen for each candidate rule."""
+
+    model_config = ConfigDict(extra='forbid')
+
+    operations: list[Operation] = Field(description='An operation for every candidate.')
+
+
+CHOOSE_OPERATIONS = ToolSchema(
+    'choose_operations',
+    'Save the operation chosen for each candidate rule. Call it once, with every operation.',
+    Operations.model_json_schema(),
+)
+
+
+def learn_rules(
+    events: Sequence[TraceEvent],
+    *,
+    router: ModelRouter,
+    memory: MemoryStore,
+    trace: Trace,
+    search_limit: int,
+) -> list[MemoryChange]:
+    """Turn the answers in a run's trace into rules, and return every change it made.
+
+    `trace` is that run's trace: it gets each model request and reply, then a
+    `memory_op` event for each operation and a `memory_rejected` event for each one
     rejected. Raises RoutingError, before sending anything, if no model in `router`
-    may see what the run read, and ModelError if the model call fails.
+    may see what a request holds, and ModelError if a model call fails.
     """
+    answers, emails = _read_run(events)
+    if not answers:
+        return []
+    # The agent wrote each question after reading whatever it had read so far, so the
+    # request is as sensitive as anything in the run.
+    origins = [e.payload['origin'] for e in events if e.type == 'tool_output']
+    request = _rules_request(answers, emails)
+    proposals, decision = _ask(router, origins, request, RuleProposals, trace)
+    if proposals is None:
+        return []
+
+    by = f'memory writer, run {trace.run_id}'
+    learned: list[MemoryChange] = []
+    pending: list[tuple[ProposedRule, list[MemoryRecord], dict[str, Any]]] = []
+    for proposal in proposals.rules:
+        ans = answers.get(proposal.answer)
+        if ans is None:  # cites no answer of this run, so it isn't the user's
+            trace.append(
+                'memory_rejected',
+                {
+                    'reason': f'No answer {proposal.answer} in this run.',
+                    'rule': proposal.model_dump(),
+                },
+            )
+            continue
+        found = memory.search(proposal.rule, limit=search_limit)
+        if found:
+            pending.append((proposal, found, ans))
+            continue
+        # Nothing similar is stored, so there is nothing to reconcile.
+        change = _add(memory, proposal.rule, decision.tag, why=_why(ans), by=by)
+        _log(trace, 'add', proposal, ans, change)
+        learned.append(change)
+    if not pending:
+        return learned
+
+    # The records shown may hold real email, so they count toward the route too.
+    shown = [r.origin for _, found, _ in pending for r in found]
+    chosen, decision = _ask(router, origins + shown, _reconcile_request(pending), Operations, trace)
+    if chosen is None:
+        return learned
+    for operation in chosen.operations:
+        try:
+            # Check before indexing: pending[0 - 1] and pending[-1 - 1] are valid Python.
+            if not 1 <= operation.candidate <= len(pending):
+                raise _Rejected(f'No candidate {operation.candidate}.')
+            proposal, found, ans = pending[operation.candidate - 1]
+            change = _apply(
+                memory, operation, proposal.rule, found, decision.tag, why=_why(ans), by=by
+            )
+        except _Rejected as e:
+            trace.append('memory_rejected', {'reason': str(e), 'operation': operation.model_dump()})
+            continue
+        _log(trace, operation.op, proposal, ans, change)
+        if change is not None:
+            learned.append(change)
+    return learned
+
+
+def _read_run(
+    events: Sequence[TraceEvent],
+) -> tuple[dict[int, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """The run's answers, numbered from 1 as the model cites them, and the emails it fetched."""
     calls: dict[str, dict[str, Any]] = {}  # call ID -> the tool_call event's payload
     fetched_emails: dict[str, dict[str, Any]] = {}  # message ID -> sender, subject
-    answers: dict[int, dict[str, Any]] = {}  # numbered from 1, as the model cites them
+    answers: dict[int, dict[str, Any]] = {}
     number = 1
     for event in events:
         if event.type == 'tool_call':
@@ -107,14 +213,17 @@ def learn_rules(
                     'answer': event.payload['output']['answer'],
                 }
                 number += 1
+    return answers, fetched_emails
 
-    if not answers:
-        return []
 
+def _rules_request(
+    answers: dict[int, dict[str, Any]], emails: dict[str, dict[str, Any]]
+) -> ModelRequest:
+    """Call 1: each answer, with its question and its message's sender and subject."""
     texts: list[str] = []
     for number, ans in answers.items():
         # None for a message no fetch in this run listed, such as one already read.
-        email = fetched_emails.get(ans['message_id'])
+        email = emails.get(ans['message_id'])
         texts.append(
             MEMORY_WRITER_ANSWER.format(
                 number=number,
@@ -125,23 +234,49 @@ def learn_rules(
             )
         )
     message = UserMessage('\n\n'.join(texts))
-    model_request = ModelRequest(
-        system=MEMORY_WRITER_PROMPT, messages=(message,), tools=(SAVE_RULES,)
+    return ModelRequest(system=MEMORY_WRITER_PROMPT, messages=(message,), tools=(SAVE_RULES,))
+
+
+def _reconcile_request(
+    pending: list[tuple[ProposedRule, list[MemoryRecord], dict[str, Any]]],
+) -> ModelRequest:
+    """Call 2: each candidate, numbered from 1, with the records its search found."""
+    text = '\n\n'.join(
+        MEMORY_RECONCILE_CANDIDATE.format(
+            number=n,
+            rule=proposal.rule,
+            records='\n'.join(MEMORY_RECONCILE_RECORD.format(id=r.id, text=r.text) for r in found),
+        )
+        for n, (proposal, found, _) in enumerate(pending, start=1)
     )
-    # The agent wrote each question after reading whatever it had read so far, so the
-    # request is as sensitive as anything in the run.
-    origins = [e.payload['origin'] for e in events if e.type == 'tool_output']
+    return ModelRequest(
+        system=MEMORY_RECONCILE_PROMPT, messages=(UserMessage(text),), tools=(CHOOSE_OPERATIONS,)
+    )
+
+
+def _ask[M: BaseModel](
+    router: ModelRouter,
+    origins: list[DataOrigin],
+    request: ModelRequest,
+    schema: type[M],
+    trace: Trace,
+) -> tuple[M | None, RoutingDecision]:
+    """Route and send `request`, trace both sides, and read its one tool call as `schema`.
+
+    None, with a `memory_rejected` event, if the reply isn't exactly one call to the
+    request's tool, or the call breaks the schema.
+    """
     client, decision = router.route(origins)
     trace.append(
         'model_request',
         {
             **asdict(decision),
-            'system': MEMORY_WRITER_PROMPT,
-            'tools': [SAVE_RULES.name],
-            'messages': [as_json(m) for m in model_request.messages],
+            'system': request.system,
+            'tools': [t.name for t in request.tools],
+            'messages': [as_json(m) for m in request.messages],
         },
     )
-    reply = client.complete(model_request)
+    reply = client.complete(request)
     trace.append(
         'model_reply',
         {
@@ -150,51 +285,90 @@ def learn_rules(
             'usage': asdict(reply.usage),
         },
     )
-    tool_calls = reply.message.tool_calls
-    if (
-        reply.stop_reason != StopReason.TOOL_USE
-        or len(tool_calls) != 1
-        or tool_calls[0].name != SAVE_RULES.name
-    ):
-        trace.append('memory_rejected', {'reason': 'The reply was not one save_rules call.'})
-        return []
+    tool = request.tools[0].name
+    calls = reply.message.tool_calls
+    if reply.stop_reason != StopReason.TOOL_USE or len(calls) != 1 or calls[0].name != tool:
+        trace.append('memory_rejected', {'reason': f'The reply was not one {tool} call.'})
+        return None, decision
     try:
-        proposals = RuleProposals.model_validate(tool_calls[0].arguments)
+        return schema.model_validate(calls[0].arguments), decision
     except ValidationError as e:
-        trace.append('memory_rejected', {'reason': f'The rules broke the schema: {e}'})
-        return []
+        trace.append('memory_rejected', {'reason': f'The {tool} call broke the schema: {e}'})
+        return None, decision
 
-    learned: list[MemoryRecord] = []
-    for proposal in proposals.rules:
-        ans = answers.get(proposal.answer)
-        if ans is None:  # cites no answer of this run, so it isn't the user's
-            trace.append(
-                'memory_rejected',
-                {
-                    'reason': f'No answer {proposal.answer} in this run.',
-                    'rule': proposal.model_dump(),
-                },
-            )
-            continue
-        record = memory.add(
-            type='rule',
-            text=proposal.rule,
-            source='user_direct',
-            origin=decision.tag,
-            why=f'You answered "{ans["answer"]}" to "{ans["question"]}"',
-            by=f'memory writer, run {trace.run_id}',
-        )
-        trace.append(
-            'memory_op',
-            {
-                'op': 'add',
-                'record': asdict(record),
-                'answer': {
-                    'number': proposal.answer,
-                    'question': ans['question'],
-                    'text': ans['answer'],
-                },
+
+class _Rejected(Exception):
+    """An operation the code doesn't allow. The message says why."""
+
+
+def _apply(
+    memory: MemoryStore,
+    operation: Operation,
+    rule: str,
+    found: list[MemoryRecord],
+    origin: DataOrigin,
+    *,
+    why: str,
+    by: str,
+) -> MemoryChange | None:
+    """Apply `operation` to the candidate `rule`, and return the change: None for a no-op.
+
+    Raises _Rejected unless an update or delete names a record in `found`, the records
+    shown with this candidate, and that record still exists; an update also needs text.
+    """
+    if operation.op == 'no-op':
+        return None
+    if operation.op == 'add':
+        return _add(memory, rule, origin, why=why, by=by)
+    if operation.record not in [r.id for r in found]:
+        raise _Rejected(f'Record {operation.record} was not shown with this candidate.')
+    try:
+        if operation.op == 'delete':
+            return memory.delete(operation.record, why=why, by=by)
+        if operation.rule is None:
+            raise _Rejected('An update needs the new text.')
+        return memory.update(operation.record, text=operation.rule, origin=origin, why=why, by=by)
+    except RecordNotFoundError:  # an earlier operation in this reply deleted it
+        raise _Rejected(f'Record {operation.record} no longer exists.') from None
+
+
+def _add(memory: MemoryStore, rule: str, origin: DataOrigin, *, why: str, by: str) -> MemoryChange:
+    """Add `rule`, and return the change the store logged for it."""
+    record = memory.add(type='rule', text=rule, source='user_direct', origin=origin, why=why, by=by)
+    return MemoryChange(
+        at=record.created_at,
+        record_id=record.id,
+        action='add',
+        before=None,
+        after=record,
+        why=why,
+        by=by,
+    )
+
+
+def _why(ans: dict[str, Any]) -> str:
+    return f'You answered "{ans["answer"]}" to "{ans["question"]}"'
+
+
+def _log(
+    trace: Trace,
+    op: str,
+    proposal: ProposedRule,
+    ans: dict[str, Any],
+    change: MemoryChange | None,
+) -> None:
+    """Log one operation with the record before and after it: both None for a no-op."""
+    trace.append(
+        'memory_op',
+        {
+            'op': op,
+            'rule': proposal.rule,
+            'before': asdict(change.before) if change and change.before else None,
+            'after': asdict(change.after) if change and change.after else None,
+            'answer': {
+                'number': proposal.answer,
+                'question': ans['question'],
+                'text': ans['answer'],
             },
-        )
-        learned.append(record)
-    return learned
+        },
+    )
