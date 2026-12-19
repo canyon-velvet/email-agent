@@ -159,9 +159,9 @@ class MemoryStore:
 
         The record keeps its ID, type, source, creation time and usage count, and its
         origin unless `origin` gives a new one; its `updated_at` becomes the change's
-        time. Raises ValueError if `text` is blank,
-        RecordNotFoundError if no record has the ID, and NotAMemoryStoreError if the file
-        is something else; none of them writes anything.
+        time. Raises ValueError if `text` is blank, RecordNotFoundError if no record has
+        the ID, and NotAMemoryStoreError if the file is something else; none of them
+        writes anything.
         """
         if not text.strip():
             raise ValueError('a memory record needs text')

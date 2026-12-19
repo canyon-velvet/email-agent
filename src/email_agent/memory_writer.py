@@ -5,10 +5,11 @@
       no answers: no model call
       call 1: ask a model to word each lasting preference as a rule
       keep each rule that cites one of the run's answers; reject and log the rest
-      search memory for each rule; add at once each one that finds nothing
-      call 2: show each other rule, a candidate, with the records its search found;
+      search memory's rules for each rule (never facts); add at once each that finds none
+      call 2: show each other rule, a candidate, with the rules its search found;
         the model picks add, update or delete one of those records, or no-op
-      apply each operation the code allows; reject and log the rest
+      apply the first operation for each candidate if the code allows it; reject and log
+        the rest, and each candidate left out
       a reply that doesn't fit its schema changes nothing more
 
 Only the user's answers make rules, and code enforces it, not the prompt: a rule that
