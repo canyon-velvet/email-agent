@@ -183,6 +183,22 @@ def test_an_update_replaces_the_text_and_keeps_everything_else(tmp_path):
     assert (change.before, change.after) == (record, updated)
 
 
+def test_an_update_can_give_the_record_a_new_origin(tmp_path):
+    # The memory writer's new text is as sensitive as what it was written from (#43).
+    store = MemoryStore(tmp_path / 'memory.db')
+    record = add_rule(store)  # public
+
+    change = store.update(
+        record.id, text=EDITED, origin='email_content', why='Learned.', by='memory writer'
+    )
+
+    [updated] = store.records()
+    assert (updated.text, updated.origin) == (EDITED, 'email_content')
+    assert change.before is not None and change.before.origin == 'public'
+    assert change.after == updated
+    assert store.changes()[-1] == change
+
+
 def test_a_delete_removes_the_record_and_leaves_the_rest(tmp_path):
     store = MemoryStore(tmp_path / 'memory.db')
     record, other = add_rule(store), add_rule(store, 'Star mail from my manager.')
