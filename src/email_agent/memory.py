@@ -152,13 +152,16 @@ class MemoryStore:
         rows = self._read(f'SELECT {COLUMNS} FROM records ORDER BY id')
         return [MemoryRecord(*row) for row in rows]
 
-    def update(self, record_id: int, *, text: str, why: str, by: str) -> MemoryChange:
+    def update(
+        self, record_id: int, *, text: str, why: str, by: str, origin: DataOrigin | None = None
+    ) -> MemoryChange:
         """Replace a record's text, log the change, and return it.
 
-        The record keeps its ID, type, source, origin, creation time and usage count; its
-        `updated_at` becomes the change's time. Raises ValueError if `text` is blank,
-        RecordNotFoundError if no record has the ID, and NotAMemoryStoreError if the file
-        is something else; none of them writes anything.
+        The record keeps its ID, type, source, creation time and usage count, and its
+        origin unless `origin` gives a new one; its `updated_at` becomes the change's
+        time. Raises ValueError if `text` is blank, RecordNotFoundError if no record has
+        the ID, and NotAMemoryStoreError if the file is something else; none of them
+        writes anything.
         """
         if not text.strip():
             raise ValueError('a memory record needs text')
@@ -177,10 +180,11 @@ class MemoryStore:
                 if row is None:
                     raise RecordNotFoundError(f'No record {record_id}.')
                 before = MemoryRecord(*row)
-                after = replace(before, text=text, updated_at=now)
+                origin = before.origin if origin is None else origin
+                after = replace(before, text=text, origin=origin, updated_at=now)
                 db.execute(
-                    'UPDATE records SET text = ?, updated_at = ? WHERE id = ?',
-                    (text, now, record_id),
+                    'UPDATE records SET text = ?, origin = ?, updated_at = ? WHERE id = ?',
+                    (text, origin, now, record_id),
                 )
                 db.execute(
                     'INSERT INTO changes (at, record_id, action, before, after, why, by)'

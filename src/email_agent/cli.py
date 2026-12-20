@@ -458,18 +458,27 @@ def triage(
 
     # Your answers become rules, even if the run stopped early: they're yours either way.
     learning_error = None
+    logged = len(memory.changes())
     try:
-        learned = learn_rules(
+        learn_rules(
             read_trace(trace_dir, trace.run_id),
             router=ModelRouter({writer.destination: writer}),
             memory=memory,
             trace=trace,
+            search_limit=config.memory.search_limit,
         )
     except (RoutingError, ModelError) as e:
-        learned, learning_error = [], e
-    for record in learned:
+        learning_error = e
+    # From the change log, not learn_rules's return value: if the writer's second call
+    # fails, the rules it added before that call are stored, so they're shown too.
+    learned = memory.changes()[logged:]
+    for change in learned:
+        # An added or updated rule is shown as it is now, a deleted one as it was.
+        record = change.before if change.after is None else change.after
+        assert record is not None  # a change has a record before it, after it, or both
         first, _, rest = record.text.partition('\n')
-        _echo(f'Learned rule {record.id}: {first}')
+        verb = {'add': 'Learned', 'update': 'Updated', 'delete': 'Deleted'}[change.action]
+        _echo(f'{verb} rule {change.record_id}: {first}')
         if rest:
             # Indented, so a rule's text can't pose as a change or the run ID.
             _echo(rest, indent='    ')
@@ -478,6 +487,9 @@ def triage(
     if run.result.status != 'end_turn':
         typer.echo(f'The run stopped early: {run.result.status}', err=True)
     if learning_error is not None:
-        typer.echo(f'No rules were learned from your answers: {learning_error}', err=True)
+        if learned:
+            typer.echo(f'Not every rule from your answers was learned: {learning_error}', err=True)
+        else:
+            typer.echo(f'No rules were learned from your answers: {learning_error}', err=True)
     if run.result.status != 'end_turn' or learning_error is not None:
         raise typer.Exit(code=1)
