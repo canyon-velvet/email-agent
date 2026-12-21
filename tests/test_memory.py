@@ -1,4 +1,5 @@
-"""The memory store: records that last between runs, and a log of every change (#40, #44).
+"""The memory store: records that last between runs, a log of every change (#40, #44), and
+the runs the memory writer has learned from (#43).
 
 The store is tested through its public interface, as the mail providers are; the
 `memory` commands through the CLI, with the run config naming the store.
@@ -146,7 +147,7 @@ def test_a_record_needs_text(text, tmp_path):
     assert not path.exists()
 
 
-@pytest.mark.parametrize('use', ['read', 'write', 'update', 'delete'])
+@pytest.mark.parametrize('use', ['read', 'write', 'update', 'delete', 'check', 'mark'])
 @pytest.mark.parametrize('make', [not_sqlite, another_database])
 def test_a_file_that_isnt_a_memory_store_is_refused_and_left_alone(make, use, tmp_path):
     path = make(tmp_path / 'memory.db')
@@ -160,8 +161,12 @@ def test_a_file_that_isnt_a_memory_store_is_refused_and_left_alone(make, use, tm
             add_rule(store)
         elif use == 'update':
             store.update(1, text=EDITED, why='Corrected.', by='memory edit')
-        else:
+        elif use == 'delete':
             store.delete(1, why='Revoked.', by='memory delete')
+        elif use == 'check':
+            store.has_learned_from(RUN_ID)
+        else:
+            store.mark_learned(RUN_ID)
 
     assert str(path) in str(raised.value)
     assert path.read_bytes() == before
@@ -305,6 +310,71 @@ def test_the_example_config_keeps_memory_in_a_git_ignored_folder():
     result = subprocess.run(['git', 'check-ignore', '-q', str(folder / 'any-file')], cwd=repo)
 
     assert result.returncode == 0, f'{folder}/ is not git-ignored'
+
+
+# --- the runs the memory writer has learned from (#43) ---
+
+OTHER_RUN = '20251215T101500Z-5e6f7a8b'
+
+
+def test_no_run_is_learned_from_until_it_is_marked_and_checking_creates_nothing(tmp_path):
+    store = MemoryStore(tmp_path / 'memory' / 'memory.db')
+
+    assert not store.has_learned_from(RUN_ID)
+    assert not (tmp_path / 'memory').exists()
+
+
+def test_marking_a_run_learned_from_makes_the_store_and_marks_only_that_run(tmp_path):
+    store = MemoryStore(tmp_path / 'memory' / 'memory.db')
+
+    store.mark_learned(RUN_ID)
+
+    assert store.has_learned_from(RUN_ID)
+    assert not store.has_learned_from(OTHER_RUN)
+    assert store.records() == [] and store.changes() == []
+
+
+def test_marking_a_run_twice_is_harmless(tmp_path):
+    store = MemoryStore(tmp_path / 'memory.db')
+
+    store.mark_learned(RUN_ID)
+    store.mark_learned(RUN_ID)
+
+    assert store.has_learned_from(RUN_ID)
+
+
+def test_marking_a_run_leaves_the_records_and_the_change_log_alone(tmp_path):
+    store = MemoryStore(tmp_path / 'memory.db')
+    record = add_rule(store)
+    changes = store.changes()
+
+    store.mark_learned(RUN_ID)
+
+    assert store.records() == [record]
+    assert store.changes() == changes
+
+
+def made_before_runs_were_marked(path: Path) -> None:
+    """Leave only the tables a store had before #43: records and changes."""
+    db = sqlite3.connect(path)
+    for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall():
+        if name not in ('records', 'changes') and not name.startswith('sqlite_'):
+            db.execute(f'DROP TABLE "{name}"')
+    db.commit()
+    db.close()
+
+
+def test_a_store_made_before_runs_were_marked_has_learned_from_none_and_can_mark_one(tmp_path):
+    path = tmp_path / 'memory.db'
+    store = MemoryStore(path)
+    record = add_rule(store)
+    made_before_runs_were_marked(path)
+
+    assert not store.has_learned_from(RUN_ID)
+    store.mark_learned(RUN_ID)
+
+    assert store.has_learned_from(RUN_ID)
+    assert store.records() == [record]
 
 
 # --- the memory commands ---
