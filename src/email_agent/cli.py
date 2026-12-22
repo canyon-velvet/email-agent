@@ -2,6 +2,7 @@
 
 import json
 import re
+import shlex
 import sys
 import textwrap
 import unicodedata
@@ -24,7 +25,14 @@ from email_agent.memory import (
 from email_agent.memory_writer import learn_rules
 from email_agent.model import ModelError
 from email_agent.router import ModelRouter, RoutingError
-from email_agent.trace import RunNotFoundError, prune_runs, read_trace, start_run
+from email_agent.trace import (
+    RunNotFoundError,
+    Trace,
+    TraceEvent,
+    prune_runs,
+    read_trace,
+    start_run,
+)
 from email_agent.triage import run_triage
 from email_agent.user import Question
 
@@ -441,6 +449,12 @@ def triage(
         # cloud model.
         typer.echo(str(e), err=True)
         typer.echo(f'Run ID: {trace.run_id}', err=True)
+        # The writer doesn't run after a failed run, so any answers wait for memory learn.
+        typer.echo(
+            'If you answered any of its questions, learn from them later with: '
+            + _learn_command(trace.run_id, config_path, trace_dir),
+            err=True,
+        )
         raise typer.Exit(code=1) from None
 
     if run.result.text:
@@ -457,21 +471,105 @@ def triage(
             _echo(f'draft: {draft.body}', indent='    ')
 
     # Your answers become rules, even if the run stopped early: they're yours either way.
-    learning_error = None
+    learned, learning_error = _learn(
+        read_trace(trace_dir, trace.run_id),
+        trace.run_id,
+        ModelRouter({writer.destination: writer}),
+        memory,
+        trace,
+        config.memory.search_limit,
+    )
+    _echo_learned(learned)
+    _echo(f'Run ID: {trace.run_id}')
+
+    if run.result.status != 'end_turn':
+        typer.echo(f'The run stopped early: {run.result.status}', err=True)
+    if learning_error is not None:
+        _echo_learning_error(learning_error, learned, trace.run_id, config_path, trace_dir)
+    if run.result.status != 'end_turn' or learning_error is not None:
+        raise typer.Exit(code=1)
+
+
+@memory_app.command('learn')
+def memory_learn(
+    run_id: Annotated[str, typer.Argument(help='ID of the run to learn from.')],
+    config_path: Annotated[
+        Path,
+        typer.Option('--config', help='The run config: which model and memory.'),
+    ],
+    trace_dir: Annotated[
+        Path,
+        typer.Option('--trace-dir', help='Read the run from, and write this one to, here.'),
+    ] = Path('traces'),
+) -> None:
+    """Learn rules from a past run's answers, such as a run that stopped before it could.
+
+    A run already learned from changes nothing. The writer's requests go into a new
+    run's trace, which names the run it learned from.
+    """
+    try:
+        config = load_config(config_path)
+        memory = MemoryStore(config.memory.path)
+        writer = make_model_client(config.models.memory_writer)
+    except (ConfigError, ModelError) as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(code=1) from None
+    try:
+        events = read_trace(trace_dir, run_id)
+    except RunNotFoundError:
+        typer.echo(f'Run {run_id} not found in {trace_dir}.', err=True)
+        raise typer.Exit(code=1) from None
+    try:
+        learned_before = memory.has_learned_from(run_id)
+    except NotAMemoryStoreError as e:  # stops it before any request
+        typer.echo(str(e), err=True)
+        raise typer.Exit(code=1) from None
+    if learned_before:
+        _echo(f'Already learned from run {run_id}: nothing changed.')
+        return
+
+    trace = start_run(trace_dir)
+    trace.append('memory_learn', {'run_id': run_id})
+    router = ModelRouter({writer.destination: writer})
+    learned, error = _learn(events, run_id, router, memory, trace, config.memory.search_limit)
+    _echo_learned(learned)
+    if not learned and error is None:
+        _echo('No rules were learned.')
+    _echo(f'Run ID: {trace.run_id}')
+    if error is not None:
+        _echo_learning_error(error, learned, run_id, config_path, trace_dir)
+        raise typer.Exit(code=1)
+
+
+def _learn(
+    events: list[TraceEvent],
+    run_id: str,
+    router: ModelRouter,
+    memory: MemoryStore,
+    trace: Trace,
+    search_limit: int,
+) -> tuple[list[MemoryChange], RoutingError | ModelError | None]:
+    """Run the memory writer on run `run_id`'s events: the changes it made, and its error."""
     logged = len(memory.changes())
+    error = None
     try:
         learn_rules(
-            read_trace(trace_dir, trace.run_id),
-            router=ModelRouter({writer.destination: writer}),
+            events,
+            run_id=run_id,
+            router=router,
             memory=memory,
             trace=trace,
-            search_limit=config.memory.search_limit,
+            search_limit=search_limit,
         )
     except (RoutingError, ModelError) as e:
-        learning_error = e
+        error = e
     # From the change log, not learn_rules's return value: if the writer's second call
     # fails, the rules it added before that call are stored, so they're shown too.
-    learned = memory.changes()[logged:]
+    return memory.changes()[logged:], error
+
+
+def _echo_learned(learned: list[MemoryChange]) -> None:
+    """Print each change the memory writer made, one line per rule."""
     for change in learned:
         # An added or updated rule is shown as it is now, a deleted one as it was.
         record = change.before if change.after is None else change.after
@@ -482,14 +580,24 @@ def triage(
         if rest:
             # Indented, so a rule's text can't pose as a change or the run ID.
             _echo(rest, indent='    ')
-    _echo(f'Run ID: {trace.run_id}')
 
-    if run.result.status != 'end_turn':
-        typer.echo(f'The run stopped early: {run.result.status}', err=True)
-    if learning_error is not None:
-        if learned:
-            typer.echo(f'Not every rule from your answers was learned: {learning_error}', err=True)
-        else:
-            typer.echo(f'No rules were learned from your answers: {learning_error}', err=True)
-    if run.result.status != 'end_turn' or learning_error is not None:
-        raise typer.Exit(code=1)
+
+def _echo_learning_error(
+    error: Exception,
+    learned: list[MemoryChange],
+    run_id: str,
+    config_path: Path,
+    trace_dir: Path,
+) -> None:
+    """Say the writer failed, and how to try again: the run isn't marked learned from."""
+    if learned:
+        typer.echo(f'Not every rule from your answers was learned: {error}', err=True)
+    else:
+        typer.echo(f'No rules were learned from your answers: {error}', err=True)
+    typer.echo(f'To try again later: {_learn_command(run_id, config_path, trace_dir)}', err=True)
+
+
+def _learn_command(run_id: str, config_path: Path, trace_dir: Path) -> str:
+    """The memory learn command for this run, quoted so it can be pasted into a shell."""
+    args = [run_id, '--config', str(config_path), '--trace-dir', str(trace_dir)]
+    return 'email-agent memory learn ' + shlex.join(args)
