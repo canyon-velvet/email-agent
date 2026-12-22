@@ -22,7 +22,7 @@ from email_agent.memory import (
     NotAMemoryStoreError,
     RecordNotFoundError,
 )
-from email_agent.memory_writer import learn_rules
+from email_agent.memory_writer import has_answers, learn_rules
 from email_agent.model import ModelError
 from email_agent.router import ModelRouter, RoutingError
 from email_agent.trace import (
@@ -31,6 +31,7 @@ from email_agent.trace import (
     TraceEvent,
     prune_runs,
     read_trace,
+    run_started_at,
     start_run,
 )
 from email_agent.triage import run_triage
@@ -449,12 +450,10 @@ def triage(
         # cloud model.
         typer.echo(str(e), err=True)
         typer.echo(f'Run ID: {trace.run_id}', err=True)
-        # The writer doesn't run after a failed run, so any answers wait for memory learn.
-        typer.echo(
-            'If you answered any of its questions, learn from them later with: '
-            + _learn_command(trace.run_id, config_path, trace_dir),
-            err=True,
-        )
+        # The writer doesn't run after a failed run, so its answers wait for memory learn.
+        if has_answers(read_trace(trace_dir, trace.run_id)):
+            command = _learn_command(trace.run_id, config_path, trace_dir)
+            typer.echo(f'Learn from your answers later with: {command}', err=True)
         raise typer.Exit(code=1) from None
 
     if run.result.text:
@@ -509,12 +508,15 @@ def memory_learn(
     """
     try:
         config = load_config(config_path)
-        memory = MemoryStore(config.memory.path)
-        writer = make_model_client(config.models.memory_writer)
-    except (ConfigError, ModelError) as e:
+    except ConfigError as e:
         typer.echo(str(e), err=True)
         raise typer.Exit(code=1) from None
+    memory = MemoryStore(config.memory.path)
     try:
+        # Exactly as start_run makes IDs: on a disk that ignores case, another case
+        # would open the same trace, but not match the ID memory marked.
+        if run_started_at(run_id) is None:
+            raise RunNotFoundError(run_id)
         events = read_trace(trace_dir, run_id)
     except RunNotFoundError:
         typer.echo(f'Run {run_id} not found in {trace_dir}.', err=True)
@@ -524,9 +526,18 @@ def memory_learn(
     except NotAMemoryStoreError as e:  # stops it before any request
         typer.echo(str(e), err=True)
         raise typer.Exit(code=1) from None
+    # Neither of these needs a model, so neither needs an API key, or makes a run.
     if learned_before:
         _echo(f'Already learned from run {run_id}: nothing changed.')
         return
+    if not has_answers(events):
+        _echo(f'Run {run_id} has no answers to learn from.')
+        return
+    try:
+        writer = make_model_client(config.models.memory_writer)
+    except ModelError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(code=1) from None
 
     trace = start_run(trace_dir)
     trace.append('memory_learn', {'run_id': run_id})
@@ -534,7 +545,7 @@ def memory_learn(
     learned, error = _learn(events, run_id, router, memory, trace, config.memory.search_limit)
     _echo_learned(learned)
     if not learned and error is None:
-        _echo('No rules were learned.')
+        _echo('No rules were learned.')  # the answers held no lasting preference
     _echo(f'Run ID: {trace.run_id}')
     if error is not None:
         _echo_learning_error(error, learned, run_id, config_path, trace_dir)
@@ -590,11 +601,12 @@ def _echo_learning_error(
     trace_dir: Path,
 ) -> None:
     """Say the writer failed, and how to try again: the run isn't marked learned from."""
+    # Escaped: a reply the writer couldn't use is quoted in the error.
     if learned:
-        typer.echo(f'Not every rule from your answers was learned: {error}', err=True)
+        _echo(f'Not every rule from your answers was learned: {error}', err=True)
     else:
-        typer.echo(f'No rules were learned from your answers: {error}', err=True)
-    typer.echo(f'To try again later: {_learn_command(run_id, config_path, trace_dir)}', err=True)
+        _echo(f'No rules were learned from your answers: {error}', err=True)
+    _echo(f'To try again later: {_learn_command(run_id, config_path, trace_dir)}', err=True)
 
 
 def _learn_command(run_id: str, config_path: Path, trace_dir: Path) -> str:

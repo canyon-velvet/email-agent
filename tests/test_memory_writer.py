@@ -19,6 +19,7 @@ from email_agent.memory import MemoryChange, MemoryRecord, MemoryStore
 from email_agent.memory_writer import learn_rules
 from email_agent.model import (
     AssistantMessage,
+    ModelError,
     ModelReply,
     ScriptedModelClient,
     ScriptExhaustedError,
@@ -340,12 +341,16 @@ VALID = {'rules': [rule(1, RULE)]}
         'cut-off',
     ],
 )
-def test_output_that_breaks_the_schema_is_logged_and_nothing_is_stored(reply, tmp_path):
+def test_output_that_breaks_the_schema_is_logged_stores_nothing_and_raises(reply, tmp_path):
     trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
 
-    learned, _ = learn(trace, events, memory, reply)
+    # A reply the writer can't use is a failed model call: the run isn't marked, so
+    # it can be learned from again (#43).
+    with pytest.raises(ModelError):
+        learn(trace, events, memory, reply)
 
-    assert learned == [] and memory.records() == [] and memory.changes() == []
+    assert memory.records() == [] and memory.changes() == []
+    assert not memory.has_learned_from(trace.run_id)
     [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
     assert rejected['reason']
     assert added_events(tmp_path, trace, events, 'memory_op') == []
@@ -856,13 +861,16 @@ VALID_OPS = {'operations': [operation(1, 'no-op')]}
         'cut-off',
     ],
 )
-def test_a_second_reply_that_breaks_the_schema_is_logged_and_changes_nothing(reply, tmp_path):
+def test_a_second_reply_that_breaks_the_schema_is_logged_changes_nothing_and_raises(
+    reply, tmp_path
+):
     remember(tmp_path, OLD)
     trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
 
-    learned, _ = learn(trace, events, memory, saves(rule(1, RULE)), reply)
+    with pytest.raises(ModelError):
+        learn(trace, events, memory, saves(rule(1, RULE)), reply)
 
-    assert learned == []
+    assert not memory.has_learned_from(trace.run_id)
     assert [r.text for r in memory.records()] == [OLD]
     assert len(memory.changes()) == 1
     [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
@@ -955,10 +963,8 @@ def test_a_rule_from_real_email_never_reaches_a_cloud_only_writer(tmp_path):
 # --- learning from each run once (#43) ---
 #
 # Once the writer has finished with a run, memory says so, and the writer never learns
-# from that run again: running it twice changes nothing. A run whose learning raised or
-# got a broken reply isn't marked, so it can be learned from again later.
-
-TEXT_ONLY = ModelReply(AssistantMessage(text='No rules.'), StopReason.END_TURN, Usage())
+# from that run again: running it twice changes nothing. A run whose learning raised,
+# as a reply it can't use does too, isn't marked, so it can be learned from again later.
 
 
 @pytest.mark.parametrize(
@@ -1035,17 +1041,6 @@ def test_a_run_whose_second_call_failed_is_learned_from_again_without_repeating_
     assert memory.has_learned_from(trace.run_id)
 
 
-@pytest.mark.parametrize('second', [False, True], ids=['first-reply', 'second-reply'])
-def test_a_reply_that_breaks_its_schema_leaves_the_run_to_learn_from_again(second, tmp_path):
-    remember(tmp_path, OLD)
-    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
-    replies = [saves(rule(1, RULE)), TEXT_ONLY] if second else [TEXT_ONLY]
-
-    learn(trace, events, memory, *replies)
-
-    assert not memory.has_learned_from(trace.run_id)
-
-
 def test_a_run_refused_by_routing_is_left_to_learn_from_again(tmp_path):
     trace, events, memory = triage_run(
         tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE], origin='email_content'
@@ -1057,12 +1052,17 @@ def test_a_run_refused_by_routing_is_left_to_learn_from_again(tmp_path):
     assert not memory.has_learned_from(trace.run_id)
 
 
-def test_the_writer_credits_its_changes_to_the_run_it_learned_from(tmp_path):
+@pytest.mark.parametrize('second', [False, True], ids=['added-at-once', 'after-a-second-call'])
+def test_the_writer_credits_its_changes_to_the_run_it_learned_from(second, tmp_path):
     # memory learn gives the writer a run of its own for its events, but the rules come
     # from the past run's answers, so the change log and the mark name that run.
+    replies = [saves(rule(1, RULE))]
+    if second:
+        old = remember(tmp_path, OLD)
+        replies.append(chooses(operation(1, 'update', record=old.id, rule=MERGED)))
     past, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
     trace = start_run(tmp_path / 'traces')
-    writer = ScriptedModelClient([saves(rule(1, RULE))])
+    writer = ScriptedModelClient(replies)
 
     [change] = learn_rules(
         events,
@@ -1078,4 +1078,4 @@ def test_the_writer_credits_its_changes_to_the_run_it_learned_from(tmp_path):
     assert not memory.has_learned_from(trace.run_id)
     assert read_trace(tmp_path / 'traces', past.run_id) == events
     own = read_trace(tmp_path / 'traces', trace.run_id)
-    assert [e.type for e in own] == ['model_request', 'model_reply', 'memory_op']
+    assert [e.type for e in own] == ['model_request', 'model_reply'] * len(replies) + ['memory_op']
