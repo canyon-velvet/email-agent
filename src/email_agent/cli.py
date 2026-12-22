@@ -545,7 +545,9 @@ def memory_learn(
     learned, error = _learn(events, run_id, router, memory, trace, config.memory.search_limit)
     _echo_learned(learned)
     if not learned and error is None:
-        _echo('No rules were learned.')  # the answers held no lasting preference
+        # It finished, but nothing came of the answers: no lasting preference, every
+        # rule rejected, or memory already said it.
+        _echo('No rules were learned.')
     _echo(f'Run ID: {trace.run_id}')
     if error is not None:
         _echo_learning_error(error, learned, run_id, config_path, trace_dir)

@@ -889,17 +889,25 @@ def test_memory_learn_on_a_run_already_learned_from_needs_no_model(triage, memor
     assert result.stdout == f'Already learned from run {run_id}: nothing changed.\n'
 
 
-def test_memory_learn_takes_a_run_id_only_as_triage_printed_it(triage, memory_learn, tmp_path):
+@pytest.mark.parametrize('copied', [False, True], ids=['another-case', 'a-copy'])
+def test_memory_learn_takes_a_run_id_only_as_triage_printed_it(
+    copied, triage, memory_learn, tmp_path
+):
     # On a disk that ignores case, as macOS's does, another case opens the same trace,
     # but memory marked the ID as printed: learning from it would repeat the learning.
+    # A copy under a name start_run never makes shows the same on any disk.
     model = CloudScript([*ASKS_ABOUT_BUILD, saves({'answer': 1, 'rule': BUILD_RULE})])
     run_id = printed_run_id(triage(model, terminal=True, stdin='Yes, archive them.\n').stdout)
+    other = f'x{run_id}' if copied else run_id.lower()
+    if copied:
+        traces = tmp_path / 'traces'
+        shutil.copy(traces / f'{run_id}.jsonl', traces / f'{other}.jsonl')
     writer = CloudScript([])
 
-    result = memory_learn(writer, run_id.lower())
+    result = memory_learn(writer, other)
 
     assert result.exit_code == 1
-    assert result.stderr == f'Run {run_id.lower()} not found in {tmp_path / "traces"}.\n'
+    assert result.stderr == f'Run {other} not found in {tmp_path / "traces"}.\n'
     assert writer.requests == []
 
 
