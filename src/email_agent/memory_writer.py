@@ -125,6 +125,7 @@ def learn_rules(
     memory: MemoryStore,
     trace: Trace,
     search_limit: int,
+    run_id: str,
 ) -> list[MemoryChange]:
     """Turn the answers in a run's trace into rules, and return every change it made.
 
@@ -136,7 +137,7 @@ def learn_rules(
     memory and its change log, but aren't returned.
     """
     answers, emails = _read_run(events)
-    if not answers:
+    if not answers or memory.has_learned_from(run_id):
         return []
     # The agent wrote each question after reading whatever it had read so far, so the
     # request is as sensitive as anything in the run.
@@ -146,7 +147,7 @@ def learn_rules(
     if proposals is None:
         return []
 
-    by = f'memory writer, run {trace.run_id}'
+    by = f'memory writer, run {run_id}'
     learned: list[MemoryChange] = []
     pending: list[tuple[ProposedRule, list[MemoryRecord], dict[str, Any]]] = []
     for proposal in proposals.rules:
@@ -170,6 +171,7 @@ def learn_rules(
         _log(trace, 'add', proposal, ans, change)
         learned.append(change)
     if not pending:
+        memory.mark_learned(run_id)
         return learned
 
     # The records shown may hold real email, so they count toward the route too.
@@ -202,6 +204,7 @@ def learn_rules(
                 'memory_rejected',
                 {'reason': f'No operation for candidate {number}.', 'rule': proposal.model_dump()},
             )
+    memory.mark_learned(run_id)
     return learned
 
 

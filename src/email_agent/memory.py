@@ -24,6 +24,8 @@ Source = Literal['user_direct', 'email_derived']
 # A record's columns, in MemoryRecord's field order, so MemoryRecord(*row) builds one.
 COLUMNS = 'id, type, text, source, origin, created_at, updated_at, usage_count'
 
+LEARNED_RUNS = 'CREATE TABLE IF NOT EXISTS learned_runs (run_id TEXT PRIMARY KEY, at TEXT NOT NULL)'
+
 # Written into the file's header when the store is made, so a file can be recognised as one.
 APPLICATION_ID = 0x454D4147  # any 32-bit number; these bytes spell 'EMAG'
 
@@ -290,13 +292,39 @@ class MemoryStore:
         by_id = {row[0]: MemoryRecord(*row) for row in rows}
         return [by_id[i] for i in ids if i in by_id]
 
-    def _read(self, sql: str) -> list[Any]:
+    def mark_learned(self, run_id: str) -> None:
+        is_new = not self._is_made()
+        if is_new:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self._path)) as db:
+            if is_new:
+                db.executescript(SCHEMA)
+            self._check(db)
+            now = datetime.now(UTC).isoformat()
+            with db:
+                db.execute(LEARNED_RUNS)
+                db.execute(
+                    'INSERT OR IGNORE INTO learned_runs (run_id, at) VALUES (?, ?)',
+                    (run_id, now)
+                )
+
+    def has_learned_from(self, run_id: str) -> bool:
+        if not self._read("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'learned_runs'"):
+            return False
+
+        row = self._read(
+            'SELECT run_id FROM learned_runs WHERE run_id = ?',
+            (run_id,)
+        )
+        return bool(row)
+
+    def _read(self, sql: str, params: tuple[Any, ...] = ()) -> list[Any]:
         """The rows `sql` selects, or none if the store isn't made yet."""
         if not self._is_made():  # connect() would create the file
             return []
         with closing(sqlite3.connect(self._path)) as db:
             self._check(db)
-            return db.execute(sql).fetchall()
+            return db.execute(sql, params).fetchall()
 
     def _is_made(self) -> bool:
         """Whether the file exists and holds something.
