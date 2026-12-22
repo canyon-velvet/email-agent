@@ -2,7 +2,7 @@
 
     learn_rules(the run's trace events) -> every change it made to memory
       find each answered question, and its message's sender and subject
-      no answers: no model call
+      no answers, or memory has already learned from this run: no model call
       call 1: ask a model to word each lasting preference as a rule
       keep each rule that cites one of the run's answers; reject and log the rest
       search memory's rules for each rule (never facts); add at once each that finds none
@@ -11,6 +11,7 @@
       apply the first operation for each candidate if the code allows it; reject and log
         the rest, and each candidate left out
       a reply that doesn't fit its schema changes nothing more
+      once every call got a usable reply, memory marks the run learned from
 
 Only the user's answers make rules, and code enforces it, not the prompt: a rule that
 cites no answer of this run is never stored, and an update or delete may only name a
@@ -20,6 +21,11 @@ reading them, and anything else the run read, so call 1 is routed by the most se
 origin in the whole run, and call 2 by that and the records it shows. Each rule the
 writer writes is tagged like the most recent call: call 1's tag for a rule added at
 once, call 2's for anything written after it.
+
+The run is marked only after the writer finishes, so a run whose learning failed or
+got a broken reply can be learned from again. A crash between the last change and the
+mark repeats the work next time; the repeat is mostly harmless, since a rule already
+added is found by its own search and shown to the model as stored.
 """
 
 from collections.abc import Sequence
@@ -129,12 +135,17 @@ def learn_rules(
 ) -> list[MemoryChange]:
     """Turn the answers in a run's trace into rules, and return every change it made.
 
-    `trace` is that run's trace: it gets each model request and reply, then a
-    `memory_op` event for each operation, and a `memory_rejected` event for each one
-    rejected and each candidate the second reply leaves out. Raises RoutingError, before
-    sending a request, if no model in `router` may see what it holds, and ModelError if
-    a model call fails. If the second call raises, the rules added before it stay in
-    memory and its change log, but aren't returned.
+    `events` are the run `run_id`'s, and the change log credits each change to it. If
+    memory has already learned from that run, nothing is sent and nothing changes; once
+    every call got a usable reply, the run is marked learned from. `trace` gets each
+    model request and reply, then a `memory_op` event for each operation, and a
+    `memory_rejected` event for each one rejected and each candidate the second reply
+    leaves out: it's the run's own trace after triage, a new run's for memory learn.
+
+    Raises RoutingError, before sending a request, if no model in `router` may see what
+    it holds, and ModelError if a model call fails; either leaves the run unmarked. If
+    the second call raises, the rules added before it stay in memory and its change log,
+    but aren't returned.
     """
     answers, emails = _read_run(events)
     if not answers or memory.has_learned_from(run_id):
