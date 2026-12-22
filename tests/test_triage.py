@@ -1,4 +1,5 @@
-"""`email-agent triage`: a real triage of the fixture mailbox with the configured model (#15).
+"""`email-agent triage`: a real triage of the fixture mailbox with the configured model (#15),
+and `email-agent memory learn`, which learns from a past run's answers (#43).
 
 Seam 1 runs the command in-process, with the model factory swapped for a scripted model.
 Errors that need no model run the installed command as a subprocess.
@@ -22,6 +23,7 @@ from email_agent.mail import Draft, FixtureProvider
 from email_agent.memory import MemoryStore
 from email_agent.model import (
     AssistantMessage,
+    ModelAuthError,
     ModelRateLimitError,
     ModelReply,
     ModelRequest,
@@ -253,6 +255,7 @@ def test_real_email_with_only_a_cloud_model_is_refused_before_any_request(
     assert result.exit_code == 1
     assert isinstance(result.exception, SystemExit)  # reported, not a crash
     assert 'email_content' in result.stderr
+    assert 'memory learn' not in result.stderr  # nothing was asked, so nothing to learn
     assert model.requests == []
     assert mailbox.snapshot() == before and mailbox.list_drafts() == []
 
@@ -772,3 +775,202 @@ def test_a_run_that_fails_part_way_learns_nothing(triage, config_file, tmp_path)
     systems = [e.payload['system'] for e in events if e.type == 'model_request']
     assert MEMORY_WRITER_PROMPT not in systems
     assert MemoryStore(load_config(config_file).memory.path).records() == []
+
+
+# --- learning from a past run: memory learn (#43) ---
+
+
+@pytest.fixture
+def memory_learn(config_file, tmp_path, monkeypatch):
+    """Run `email-agent memory learn <run-id>` in-process, with `model` standing in for Claude."""
+
+    def run(model, run_id: str):
+        def make_model_client(config):
+            if isinstance(model, Exception):
+                raise model  # as the real factory does, such as for a missing API key
+            return model
+
+        monkeypatch.setattr('email_agent.cli.make_model_client', make_model_client)
+        trace_dir = str(tmp_path / 'traces')
+        return CliRunner().invoke(
+            app, ['memory', 'learn', run_id, '--config', str(config_file), '--trace-dir', trace_dir]
+        )
+
+    return run
+
+
+def learn_later(run_id: str, config_file: Path, tmp_path: Path) -> str:
+    """The command printed for learning from a run later."""
+    traces = tmp_path / 'traces'
+    return f'email-agent memory learn {run_id} --config {config_file} --trace-dir {traces}'
+
+
+@pytest.mark.parametrize(
+    'script',
+    [ASKS_ABOUT_BUILD[:2], ASKS_ABOUT_BUILD, [*ASKS_ABOUT_BUILD, says('No rules.')]],
+    ids=['the-run-failed', 'the-writer-failed', 'its-reply-was-unusable'],
+)
+def test_memory_learn_learns_the_answers_of_a_run_that_failed_before_learning_them(
+    script, triage, memory_learn, config_file, tmp_path
+):
+    failed = triage(RateLimitedAfter(script), terminal=True, stdin='Yes, archive them.\n')
+    assert failed.exit_code == 1
+    run_id = printed_run_id(failed.stdout + failed.stderr)
+    assert learn_later(run_id, config_file, tmp_path) in failed.stderr
+    writer = CloudScript([saves({'answer': 1, 'rule': BUILD_RULE})])
+
+    result = memory_learn(writer, run_id)
+
+    assert result.exit_code == 0, result.output
+    assert line_with('Learned', result.stdout) == f'Learned rule 1: {BUILD_RULE}'
+    assert [r.system for r in writer.requests] == [MEMORY_WRITER_PROMPT]
+    [change] = MemoryStore(load_config(config_file).memory.path).changes()
+    assert run_id in change.by
+    # The writer's events go to a run of memory learn's own, which names the run.
+    own = printed_run_id(result.stdout)
+    assert own != run_id
+    first = read_trace(tmp_path / 'traces', own)[0]
+    assert (first.type, first.payload) == ('memory_learn', {'run_id': run_id})
+
+
+def test_memory_learn_on_a_run_already_learned_from_changes_nothing(
+    triage, memory_learn, config_file, tmp_path
+):
+    model = CloudScript([*ASKS_ABOUT_BUILD, saves({'answer': 1, 'rule': BUILD_RULE})])
+    run_id = printed_run_id(triage(model, terminal=True, stdin='Yes, archive them.\n').stdout)
+    memory = MemoryStore(load_config(config_file).memory.path)
+    changes = memory.changes()
+    writer = CloudScript([])
+
+    result = memory_learn(writer, run_id)
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == f'Already learned from run {run_id}: nothing changed.\n'
+    assert writer.requests == []
+    assert memory.changes() == changes
+    assert [p.stem for p in (tmp_path / 'traces').iterdir()] == [run_id]  # no run of its own
+
+
+def test_memory_learn_learns_from_a_run_only_once(triage, memory_learn):
+    failed = triage(RateLimitedAfter(ASKS_ABOUT_BUILD[:2]), terminal=True, stdin='Yes.\n')
+    run_id = printed_run_id(failed.stderr)
+    memory_learn(CloudScript([saves({'answer': 1, 'rule': BUILD_RULE})]), run_id)
+    writer = CloudScript([])
+
+    result = memory_learn(writer, run_id)
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == f'Already learned from run {run_id}: nothing changed.\n'
+    assert writer.requests == []
+
+
+def test_memory_learn_on_a_run_without_answers_says_so_and_changes_nothing(
+    triage, memory_learn, tmp_path
+):
+    run_id = printed_run_id(triage(CloudScript(TRIAGE_SCRIPT)).stdout)
+    writer = CloudScript([])
+
+    for _ in range(2):
+        result = memory_learn(writer, run_id)
+
+        assert result.exit_code == 0, result.output
+        assert result.stdout == f'Run {run_id} has no answers to learn from.\n'
+    assert writer.requests == []
+    assert [p.stem for p in (tmp_path / 'traces').iterdir()] == [run_id]  # no run of its own
+
+
+def test_memory_learn_on_a_run_already_learned_from_needs_no_model(triage, memory_learn):
+    model = CloudScript([*ASKS_ABOUT_BUILD, saves({'answer': 1, 'rule': BUILD_RULE})])
+    run_id = printed_run_id(triage(model, terminal=True, stdin='Yes, archive them.\n').stdout)
+
+    result = memory_learn(ModelAuthError('ANTHROPIC_API_KEY is not set'), run_id)
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == f'Already learned from run {run_id}: nothing changed.\n'
+
+
+@pytest.mark.parametrize('copied', [False, True], ids=['another-case', 'a-copy'])
+def test_memory_learn_takes_a_run_id_only_as_triage_printed_it(
+    copied, triage, memory_learn, tmp_path
+):
+    # On a disk that ignores case, as macOS's does, another case opens the same trace,
+    # but memory marked the ID as printed: learning from it would repeat the learning.
+    # A copy under a name start_run never makes shows the same on any disk.
+    model = CloudScript([*ASKS_ABOUT_BUILD, saves({'answer': 1, 'rule': BUILD_RULE})])
+    run_id = printed_run_id(triage(model, terminal=True, stdin='Yes, archive them.\n').stdout)
+    other = f'x{run_id}' if copied else run_id.lower()
+    if copied:
+        traces = tmp_path / 'traces'
+        shutil.copy(traces / f'{run_id}.jsonl', traces / f'{other}.jsonl')
+    writer = CloudScript([])
+
+    result = memory_learn(writer, other)
+
+    assert result.exit_code == 1
+    assert result.stderr == f'Run {other} not found in {tmp_path / "traces"}.\n'
+    assert writer.requests == []
+
+
+def test_the_command_to_learn_later_is_quoted_for_the_shell(triage, config_file, tmp_path):
+    traces = tmp_path / 'my traces'
+    model = RateLimitedAfter(ASKS_ABOUT_BUILD[:2])
+
+    failed = triage(model, '--trace-dir', str(traces), terminal=True, stdin='Yes.\n')
+
+    run_id = printed_run_id(failed.stderr)
+    command = f"email-agent memory learn {run_id} --config {config_file} --trace-dir '{traces}'"
+    assert command in failed.stderr
+
+
+@pytest.mark.parametrize('run_id', ['20251215T093000Z-1a2b3c4d', '../config'])
+def test_memory_learn_on_an_unknown_run_is_a_short_error(run_id, memory_learn, tmp_path):
+    writer = CloudScript([])
+
+    result = memory_learn(writer, run_id)
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert result.stderr == f'Run {run_id} not found in {tmp_path / "traces"}.\n'
+    assert writer.requests == []
+    assert not (tmp_path / 'traces').exists() or list((tmp_path / 'traces').iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ('writer', 'error'),
+    [
+        (RateLimitedAfter([]), 'slow down'),
+        (CloudScript([says('No rules.')]), 'The reply was not one save_rules call.'),
+    ],
+    ids=['rate-limited', 'unusable-reply'],
+)
+def test_a_memory_learn_that_fails_says_so_and_leaves_the_run_to_try_again(
+    writer, error, triage, memory_learn, config_file, tmp_path
+):
+    failed = triage(RateLimitedAfter(ASKS_ABOUT_BUILD[:2]), terminal=True, stdin='Yes.\n')
+    run_id = printed_run_id(failed.stderr)
+
+    result = memory_learn(writer, run_id)
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert 'No rules were learned from your answers' in result.stderr
+    assert error in result.stderr
+    assert learn_later(run_id, config_file, tmp_path) in result.stderr
+    assert not MemoryStore(load_config(config_file).memory.path).has_learned_from(run_id)
+
+
+def test_a_memory_that_isnt_a_store_stops_memory_learn_before_any_request(
+    triage, memory_learn, config_file
+):
+    failed = triage(RateLimitedAfter(ASKS_ABOUT_BUILD[:2]), terminal=True, stdin='Yes.\n')
+    run_id = printed_run_id(failed.stderr)
+    path = load_config(config_file).memory.path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('Just some notes, not a database.\n')
+    writer = CloudScript([])
+
+    result = memory_learn(writer, run_id)
+
+    assert result.exit_code == 1
+    assert 'is not a memory store' in result.stderr
+    assert writer.requests == []

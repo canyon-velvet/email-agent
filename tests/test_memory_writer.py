@@ -1,5 +1,5 @@
 """The memory writer: after a triage run, the user's answers become rules (#42), and
-change or withdraw the rules memory already holds (#43).
+change or withdraw the rules memory already holds; it learns from each run once (#43).
 
 Tested at its seam: a real triage run, with a scripted model and user, makes the
 trace; then the writer runs on that trace with its own scripted model. What matters is
@@ -19,8 +19,10 @@ from email_agent.memory import MemoryChange, MemoryRecord, MemoryStore
 from email_agent.memory_writer import learn_rules
 from email_agent.model import (
     AssistantMessage,
+    ModelError,
     ModelReply,
     ScriptedModelClient,
+    ScriptExhaustedError,
     StopReason,
     ToolCall,
     Usage,
@@ -124,7 +126,12 @@ def learn(
     """Run the writer with a cloud model that replies with `replies`."""
     writer = ScriptedModelClient(replies)
     learned = learn_rules(
-        events, router=ModelRouter({'cloud': writer}), memory=memory, trace=trace, search_limit=5
+        events,
+        router=ModelRouter({'cloud': writer}),
+        memory=memory,
+        trace=trace,
+        run_id=trace.run_id,
+        search_limit=5,
     )
     return learned, writer
 
@@ -223,6 +230,7 @@ def test_a_run_without_answers_makes_no_model_call_and_learns_nothing(asks, answ
 
     assert learned == [] and writer.requests == []
     assert memory.records() == []
+    assert not (tmp_path / 'memory.db').exists()  # nothing to learn, so nothing written
     assert read_trace(tmp_path / 'traces', trace.run_id) == events
 
 
@@ -333,12 +341,16 @@ VALID = {'rules': [rule(1, RULE)]}
         'cut-off',
     ],
 )
-def test_output_that_breaks_the_schema_is_logged_and_nothing_is_stored(reply, tmp_path):
+def test_output_that_breaks_the_schema_is_logged_stores_nothing_and_raises(reply, tmp_path):
     trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
 
-    learned, _ = learn(trace, events, memory, reply)
+    # A reply the writer can't use is a failed model call: the run isn't marked, so
+    # it can be learned from again (#43).
+    with pytest.raises(ModelError):
+        learn(trace, events, memory, reply)
 
-    assert learned == [] and memory.records() == [] and memory.changes() == []
+    assert memory.records() == [] and memory.changes() == []
+    assert not memory.has_learned_from(trace.run_id)
     [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
     assert rejected['reason']
     assert added_events(tmp_path, trace, events, 'memory_op') == []
@@ -375,7 +387,14 @@ def test_the_writers_request_is_routed_by_where_the_answers_came_from(
     trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE], origin=origin)
     writers = {d: ScriptedModelClient([saves(rule(1, RULE))]) for d in models}
 
-    learn_rules(events, router=ModelRouter(writers), memory=memory, trace=trace, search_limit=5)
+    learn_rules(
+        events,
+        router=ModelRouter(writers),
+        memory=memory,
+        trace=trace,
+        run_id=trace.run_id,
+        search_limit=5,
+    )
 
     assert {d: len(w.requests) for d, w in writers.items()} == {d: int(d == used) for d in models}
     [request] = added_events(tmp_path, trace, events, 'model_request')
@@ -407,7 +426,14 @@ def test_a_run_that_found_real_email_in_memory_sends_its_answers_only_to_a_local
         d: ScriptedModelClient([saves(rule(1, RULE))]) for d in ('cloud', 'local')
     }
 
-    learn_rules(events, router=ModelRouter(writers), memory=memory, trace=trace, search_limit=5)
+    learn_rules(
+        events,
+        router=ModelRouter(writers),
+        memory=memory,
+        trace=trace,
+        run_id=trace.run_id,
+        search_limit=5,
+    )
 
     assert (len(writers['cloud'].requests), len(writers['local'].requests)) == (0, 1)
     requests = added_events(tmp_path, trace, events, 'model_request')
@@ -424,7 +450,12 @@ def test_answers_about_real_email_never_reach_a_cloud_only_writer(tmp_path):
 
     with pytest.raises(RoutingError):
         learn_rules(
-            events, router=ModelRouter({'cloud': cloud}), memory=memory, trace=trace, search_limit=5
+            events,
+            router=ModelRouter({'cloud': cloud}),
+            memory=memory,
+            trace=trace,
+            run_id=trace.run_id,
+            search_limit=5,
         )
 
     assert cloud.requests == []
@@ -507,7 +538,12 @@ def test_a_search_shows_at_most_the_search_limit(tmp_path):
     writer = ScriptedModelClient([saves(rule(1, RULE)), chooses(operation(1, 'no-op'))])
 
     learn_rules(
-        events, router=ModelRouter({'cloud': writer}), memory=memory, trace=trace, search_limit=1
+        events,
+        router=ModelRouter({'cloud': writer}),
+        memory=memory,
+        trace=trace,
+        run_id=trace.run_id,
+        search_limit=1,
     )
 
     [message] = writer.requests[1].messages
@@ -825,13 +861,16 @@ VALID_OPS = {'operations': [operation(1, 'no-op')]}
         'cut-off',
     ],
 )
-def test_a_second_reply_that_breaks_the_schema_is_logged_and_changes_nothing(reply, tmp_path):
+def test_a_second_reply_that_breaks_the_schema_is_logged_changes_nothing_and_raises(
+    reply, tmp_path
+):
     remember(tmp_path, OLD)
     trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
 
-    learned, _ = learn(trace, events, memory, saves(rule(1, RULE)), reply)
+    with pytest.raises(ModelError):
+        learn(trace, events, memory, saves(rule(1, RULE)), reply)
 
-    assert learned == []
+    assert not memory.has_learned_from(trace.run_id)
     assert [r.text for r in memory.records()] == [OLD]
     assert len(memory.changes()) == 1
     [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
@@ -860,7 +899,14 @@ def test_the_second_call_is_routed_by_the_records_it_shows_too(
         'local': ScriptedModelClient([update]),
     }
 
-    learn_rules(events, router=ModelRouter(writers), memory=memory, trace=trace, search_limit=5)
+    learn_rules(
+        events,
+        router=ModelRouter(writers),
+        memory=memory,
+        trace=trace,
+        run_id=trace.run_id,
+        search_limit=5,
+    )
 
     requests = added_events(tmp_path, trace, events, 'model_request')
     assert [(r['tag'], r['destination']) for r in requests] == [('synthetic', 'cloud'), second_call]
@@ -879,7 +925,14 @@ def test_a_rule_added_after_the_second_call_takes_its_origin(tmp_path):
         'local': ScriptedModelClient([chooses(operation(1, 'add'))]),
     }
 
-    learn_rules(events, router=ModelRouter(writers), memory=memory, trace=trace, search_limit=5)
+    learn_rules(
+        events,
+        router=ModelRouter(writers),
+        memory=memory,
+        trace=trace,
+        run_id=trace.run_id,
+        search_limit=5,
+    )
 
     assert [(r.text, r.origin) for r in memory.records()] == [
         (OLD, 'email_content'),
@@ -894,9 +947,135 @@ def test_a_rule_from_real_email_never_reaches_a_cloud_only_writer(tmp_path):
 
     with pytest.raises(RoutingError):
         learn_rules(
-            events, router=ModelRouter({'cloud': cloud}), memory=memory, trace=trace, search_limit=5
+            events,
+            router=ModelRouter({'cloud': cloud}),
+            memory=memory,
+            trace=trace,
+            run_id=trace.run_id,
+            search_limit=5,
         )
 
     assert len(cloud.requests) == 1  # the first call only: the run read fixture mail
     assert [r.text for r in memory.records()] == [OLD]
     assert len(memory.changes()) == 1
+
+
+# --- learning from each run once (#43) ---
+#
+# Once the writer has finished with a run, memory says so, and the writer never learns
+# from that run again: running it twice changes nothing. A run whose learning raised,
+# as a reply it can't use does too, isn't marked, so it can be learned from again later.
+
+
+@pytest.mark.parametrize(
+    ('stored', 'replies'),
+    [
+        ([], [saves(rule(1, RULE))]),
+        ([OLD], [saves(rule(1, RULE)), chooses(operation(1, 'no-op'))]),
+        ([], [saves()]),
+    ],
+    ids=['added-at-once', 'after-a-second-call', 'no-rule'],
+)
+def test_a_run_is_marked_learned_from_once_the_writer_finishes(stored, replies, tmp_path):
+    for text in stored:
+        remember(tmp_path, text)
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+    assert not memory.has_learned_from(trace.run_id)
+
+    learn(trace, events, memory, *replies)
+
+    assert memory.has_learned_from(trace.run_id)
+
+
+def test_learning_again_from_a_run_already_learned_from_changes_nothing(tmp_path):
+    old = remember(tmp_path, OLD)
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+    learn(
+        trace,
+        events,
+        memory,
+        saves(rule(1, LUNCH_RULE), rule(1, RULE)),
+        chooses(operation(1, 'update', record=old.id, rule=MERGED)),
+    )
+    records, changes = memory.records(), memory.changes()
+    # As memory learn would read it: with the first learning's events in it.
+    traced = read_trace(tmp_path / 'traces', trace.run_id)
+
+    learned, writer = learn(trace, traced, memory)  # no reply scripted: a call would fail
+
+    assert learned == [] and writer.requests == []
+    assert (memory.records(), memory.changes()) == (records, changes)
+    assert read_trace(tmp_path / 'traces', trace.run_id) == traced
+
+
+def test_a_run_whose_second_call_failed_is_learned_from_again_without_repeating_a_rule(tmp_path):
+    # Call 2 fails after LUNCH_RULE was added at once, so the run isn't marked. Learning
+    # again finishes the job: LUNCH_RULE's search now finds LUNCH_RULE, so the model is
+    # shown it's stored already, and can leave it alone.
+    old = remember(tmp_path, OLD)
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+    proposed = saves(rule(1, LUNCH_RULE), rule(1, RULE))
+    with pytest.raises(ScriptExhaustedError):  # no reply is scripted for call 2
+        learn(trace, events, memory, proposed)
+    assert not memory.has_learned_from(trace.run_id)
+    assert [r.text for r in memory.records()] == [OLD, LUNCH_RULE]
+
+    _, writer = learn(
+        trace,
+        read_trace(tmp_path / 'traces', trace.run_id),
+        memory,
+        proposed,
+        chooses(operation(1, 'no-op'), operation(2, 'update', record=old.id, rule=MERGED)),
+    )
+
+    [message] = writer.requests[1].messages
+    assert isinstance(message, UserMessage)
+    assert message.text.startswith(
+        MEMORY_RECONCILE_CANDIDATE.format(
+            number=1,
+            rule=LUNCH_RULE,
+            records=MEMORY_RECONCILE_RECORD.format(id=2, text=LUNCH_RULE),
+        )
+    )
+    assert [r.text for r in memory.records()] == [MERGED, LUNCH_RULE]
+    assert memory.has_learned_from(trace.run_id)
+
+
+def test_a_run_refused_by_routing_is_left_to_learn_from_again(tmp_path):
+    trace, events, memory = triage_run(
+        tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE], origin='email_content'
+    )
+
+    with pytest.raises(RoutingError):  # a cloud model only, for real email
+        learn(trace, events, memory, saves(rule(1, RULE)))
+
+    assert not memory.has_learned_from(trace.run_id)
+
+
+@pytest.mark.parametrize('second', [False, True], ids=['added-at-once', 'after-a-second-call'])
+def test_the_writer_credits_its_changes_to_the_run_it_learned_from(second, tmp_path):
+    # memory learn gives the writer a run of its own for its events, but the rules come
+    # from the past run's answers, so the change log and the mark name that run.
+    replies = [saves(rule(1, RULE))]
+    if second:
+        old = remember(tmp_path, OLD)
+        replies.append(chooses(operation(1, 'update', record=old.id, rule=MERGED)))
+    past, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+    trace = start_run(tmp_path / 'traces')
+    writer = ScriptedModelClient(replies)
+
+    [change] = learn_rules(
+        events,
+        run_id=past.run_id,
+        router=ModelRouter({'cloud': writer}),
+        memory=memory,
+        trace=trace,
+        search_limit=5,
+    )
+
+    assert past.run_id in change.by and trace.run_id not in change.by
+    assert memory.has_learned_from(past.run_id)
+    assert not memory.has_learned_from(trace.run_id)
+    assert read_trace(tmp_path / 'traces', past.run_id) == events
+    own = read_trace(tmp_path / 'traces', trace.run_id)
+    assert [e.type for e in own] == ['model_request', 'model_reply'] * len(replies) + ['memory_op']

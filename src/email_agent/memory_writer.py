@@ -2,7 +2,7 @@
 
     learn_rules(the run's trace events) -> every change it made to memory
       find each answered question, and its message's sender and subject
-      no answers: no model call
+      no answers, or memory has already learned from this run: no model call
       call 1: ask a model to word each lasting preference as a rule
       keep each rule that cites one of the run's answers; reject and log the rest
       search memory's rules for each rule (never facts); add at once each that finds none
@@ -10,7 +10,8 @@
         the model picks add, update or delete one of those records, or no-op
       apply the first operation for each candidate if the code allows it; reject and log
         the rest, and each candidate left out
-      a reply that doesn't fit its schema changes nothing more
+      a reply that doesn't fit its schema raises ModelError; nothing more changes
+      once the writer finishes, memory marks the run learned from
 
 Only the user's answers make rules, and code enforces it, not the prompt: a rule that
 cites no answer of this run is never stored, and an update or delete may only name a
@@ -20,6 +21,13 @@ reading them, and anything else the run read, so call 1 is routed by the most se
 origin in the whole run, and call 2 by that and the records it shows. Each rule the
 writer writes is tagged like the most recent call: call 1's tag for a rule added at
 once, call 2's for anything written after it.
+
+The run is marked only after the writer finishes, so a run whose learning raised,
+for a reply it can't use too, can be learned from again. A crash between the last
+change and the mark repeats the work next time. Mostly that's harmless: a rule already
+added is found by its own search and shown to the model as stored. But a withdrawal
+isn't: its rule was deleted, so its search finds nothing, and the withdrawal itself
+(such as "Stop archiving...") is added as a rule.
 """
 
 from collections.abc import Sequence
@@ -31,7 +39,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationErr
 from email_agent.agent import as_json
 from email_agent.mail.mail_provider import DataOrigin
 from email_agent.memory import MemoryChange, MemoryRecord, MemoryStore, RecordNotFoundError
-from email_agent.model import ModelRequest, StopReason, ToolSchema, UserMessage
+from email_agent.model import ModelError, ModelRequest, StopReason, ToolSchema, UserMessage
 from email_agent.prompts import (
     MEMORY_RECONCILE_CANDIDATE,
     MEMORY_RECONCILE_PROMPT,
@@ -125,28 +133,33 @@ def learn_rules(
     memory: MemoryStore,
     trace: Trace,
     search_limit: int,
+    run_id: str,
 ) -> list[MemoryChange]:
     """Turn the answers in a run's trace into rules, and return every change it made.
 
-    `trace` is that run's trace: it gets each model request and reply, then a
-    `memory_op` event for each operation, and a `memory_rejected` event for each one
-    rejected and each candidate the second reply leaves out. Raises RoutingError, before
-    sending a request, if no model in `router` may see what it holds, and ModelError if
-    a model call fails. If the second call raises, the rules added before it stay in
-    memory and its change log, but aren't returned.
+    `events` are the run `run_id`'s, and the change log credits each change to it. A run
+    without answers sends nothing; so does one memory has already learned from, and
+    nothing changes. Otherwise, once the writer finishes, the run is marked learned
+    from. `trace` gets each model request and reply, then a `memory_op` event for each
+    operation, and a `memory_rejected` event for each one rejected and each candidate
+    the second reply leaves out: it's the run's own trace after triage, a new run's for
+    memory learn.
+
+    Raises RoutingError, before sending a request, if no model in `router` may see what
+    it holds, and ModelError if a model call fails or replies with something the writer
+    can't use; either leaves the run unmarked. If the second call raises, the rules
+    added before it stay in memory and its change log, but aren't returned.
     """
     answers, emails = _read_run(events)
-    if not answers:
+    if not answers or memory.has_learned_from(run_id):
         return []
     # The agent wrote each question after reading whatever it had read so far, so the
     # request is as sensitive as anything in the run.
     origins = [e.payload['origin'] for e in events if e.type == 'tool_output']
     request = _rules_request(answers, emails)
     proposals, decision = _ask(router, origins, request, RuleProposals, trace)
-    if proposals is None:
-        return []
 
-    by = f'memory writer, run {trace.run_id}'
+    by = f'memory writer, run {run_id}'
     learned: list[MemoryChange] = []
     pending: list[tuple[ProposedRule, list[MemoryRecord], dict[str, Any]]] = []
     for proposal in proposals.rules:
@@ -170,13 +183,12 @@ def learn_rules(
         _log(trace, 'add', proposal, ans, change)
         learned.append(change)
     if not pending:
+        memory.mark_learned(run_id)
         return learned
 
     # The records shown may hold real email, so they count toward the route too.
     shown = [r.origin for _, found, _ in pending for r in found]
     chosen, decision = _ask(router, origins + shown, _reconcile_request(pending), Operations, trace)
-    if chosen is None:
-        return learned
     handled: set[int] = set()  # one operation per candidate: its first, even if rejected
     for operation in chosen.operations:
         try:
@@ -202,7 +214,14 @@ def learn_rules(
                 'memory_rejected',
                 {'reason': f'No operation for candidate {number}.', 'rule': proposal.model_dump()},
             )
+    memory.mark_learned(run_id)
     return learned
+
+
+def has_answers(events: Sequence[TraceEvent]) -> bool:
+    """Whether a run's trace holds an answer, so there is something to learn from."""
+    answers, _ = _read_run(events)
+    return bool(answers)
 
 
 def _read_run(
@@ -280,11 +299,12 @@ def _ask[M: BaseModel](
     request: ModelRequest,
     schema: type[M],
     trace: Trace,
-) -> tuple[M | None, RoutingDecision]:
+) -> tuple[M, RoutingDecision]:
     """Route and send `request`, trace both sides, and read its one tool call as `schema`.
 
-    None, with a `memory_rejected` event, if the reply isn't exactly one call to the
-    request's tool, or the call breaks the schema.
+    Raises ModelError, after a `memory_rejected` event, if the reply isn't exactly one
+    call to the request's tool, or the call breaks the schema: a reply the writer can't
+    use is a failed call, so the run isn't marked learned from.
     """
     client, decision = router.route(origins)
     trace.append(
@@ -308,13 +328,15 @@ def _ask[M: BaseModel](
     tool = request.tools[0].name
     calls = reply.message.tool_calls
     if reply.stop_reason != StopReason.TOOL_USE or len(calls) != 1 or calls[0].name != tool:
-        trace.append('memory_rejected', {'reason': f'The reply was not one {tool} call.'})
-        return None, decision
+        reason = f'The reply was not one {tool} call.'
+        trace.append('memory_rejected', {'reason': reason})
+        raise ModelError(reason)
     try:
         return schema.model_validate(calls[0].arguments), decision
     except ValidationError as e:
-        trace.append('memory_rejected', {'reason': f'The {tool} call broke the schema: {e}'})
-        return None, decision
+        reason = f'The {tool} call broke the schema: {e}'
+        trace.append('memory_rejected', {'reason': reason})
+        raise ModelError(reason) from None
 
 
 class _Rejected(Exception):
