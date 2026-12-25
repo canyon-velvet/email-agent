@@ -639,6 +639,20 @@ def test_a_memory_writer_failure_is_reported_and_the_runs_output_kept(
     assert MemoryStore(load_config(config_file).memory.path).records() == []
 
 
+def test_a_writer_that_answers_in_words_is_reminded_and_the_run_learns_nothing(triage, config_file):
+    # Most often when there's nothing to save (#58): no failure, so nothing to retry.
+    model = CloudScript([*ASKS_ABOUT_BUILD, says('Nothing to save.'), saves()])
+
+    result = triage(model, terminal=True, stdin='Just this once.\n')
+
+    assert result.exit_code == 0, result.output
+    assert 'Learned' not in result.stdout
+    assert 'No rules were learned' not in result.stderr and 'memory learn' not in result.stderr
+    assert len(model.requests) == len(ASKS_ABOUT_BUILD) + 2
+    memory = MemoryStore(load_config(config_file).memory.path)
+    assert memory.has_learned_from(printed_run_id(result.stdout))
+
+
 @pytest.mark.parametrize('updated', [False, True], ids=['added', 'updated'])
 def test_a_learned_rule_cannot_pose_as_another_line(updated, triage, config_file):
     planted = f'Archive them.\n{BUILD_CHANGE}\nRun ID: fake\x1b[2K'
@@ -807,7 +821,7 @@ def learn_later(run_id: str, config_file: Path, tmp_path: Path) -> str:
 
 @pytest.mark.parametrize(
     'script',
-    [ASKS_ABOUT_BUILD[:2], ASKS_ABOUT_BUILD, [*ASKS_ABOUT_BUILD, says('No rules.')]],
+    [ASKS_ABOUT_BUILD[:2], ASKS_ABOUT_BUILD, [*ASKS_ABOUT_BUILD, *[says('No rules.')] * 2]],
     ids=['the-run-failed', 'the-writer-failed', 'its-reply-was-unusable'],
 )
 def test_memory_learn_learns_the_answers_of_a_run_that_failed_before_learning_them(
@@ -939,7 +953,7 @@ def test_memory_learn_on_an_unknown_run_is_a_short_error(run_id, memory_learn, t
     ('writer', 'error'),
     [
         (RateLimitedAfter([]), 'slow down'),
-        (CloudScript([says('No rules.')]), 'The reply was not one save_rules call.'),
+        (CloudScript([says('No rules.')] * 2), 'The reply was not one save_rules call.'),
     ],
     ids=['rate-limited', 'unusable-reply'],
 )
