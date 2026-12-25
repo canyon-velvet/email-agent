@@ -675,6 +675,8 @@ def test_an_operation_the_code_does_not_allow_is_rejected_and_logged(chosen, tmp
     [rejected] = [r for r in rejections if 'operation' in r]
     assert rejected['operation'] == {'record': None, 'rule': None, **chosen}
     assert rejected['reason']
+    # A real candidate's rule goes unsaved, so the rejection names it, to be shown (#59).
+    assert rejected.get('rule') == (rule(1, RULE) if chosen['candidate'] == 1 else None)
     assert added_events(tmp_path, trace, events, 'memory_op') == []
 
 
@@ -698,6 +700,7 @@ def test_a_rule_deleted_by_an_earlier_operation_cannot_be_updated(tmp_path):
     assert [c.action for c in learned] == ['delete']
     [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
     assert rejected['operation']['op'] == 'update' and rejected['reason']
+    assert rejected['rule'] == rule(1, RULE)
 
 
 @pytest.mark.parametrize(
@@ -729,6 +732,7 @@ def test_only_the_first_operation_for_a_candidate_is_applied(second, tmp_path):
     [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
     assert rejected['operation'] == {'record': None, 'rule': None, **second}
     assert rejected['reason']
+    assert 'rule' not in rejected  # its candidate's first operation handled the rule
     assert [op['op'] for op in added_events(tmp_path, trace, events, 'memory_op')] == ['update']
 
 
