@@ -164,3 +164,9 @@ Records in memory that share words with it:
 
 # One record under a candidate. An update or delete names it by `id`.
 MEMORY_RECONCILE_RECORD = 'Record {id}: {text}'
+
+# Sent once, after a writer's reply with no tool call. A model may answer in words, most
+# often when there's nothing to save, and not every model can be made to call a tool.
+MEMORY_TOOL_REMINDER = """\
+Only a {tool} call is read, so that reply was not. Reply again with one {tool} call, \
+even if there is nothing to save: its fields say how."""

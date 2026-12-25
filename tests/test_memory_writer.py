@@ -7,7 +7,7 @@ what the writer's model is sent, where it goes, and what reaches memory, the cha
 log and the trace.
 """
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +32,7 @@ from email_agent.prompts import (
     MEMORY_RECONCILE_CANDIDATE,
     MEMORY_RECONCILE_PROMPT,
     MEMORY_RECONCILE_RECORD,
+    MEMORY_TOOL_REMINDER,
     MEMORY_WRITER_ANSWER,
     MEMORY_WRITER_PROMPT,
 )
@@ -107,6 +108,11 @@ def rule(answer: Any, text: str) -> dict[str, Any]:
 def saves(*rules: dict[str, Any]) -> ModelReply:
     """The writer's model calling save_rules with `rules`."""
     return wants(ToolCall(id='w1', name='save_rules', arguments={'rules': list(rules)}))
+
+
+def says(text: str, stop_reason: StopReason = StopReason.END_TURN) -> ModelReply:
+    """The writer's model answering in words, with no tool call."""
+    return ModelReply(AssistantMessage(text=text), stop_reason, Usage())
 
 
 def operation(candidate: Any, op: str, **fields: Any) -> dict[str, Any]:
@@ -306,7 +312,6 @@ VALID = {'rules': [rule(1, RULE)]}
 @pytest.mark.parametrize(
     'reply',
     [
-        ModelReply(AssistantMessage(text=RULE), StopReason.END_TURN, Usage()),
         wants(ToolCall(id='w1', name='save_rule', arguments=VALID)),
         wants(
             ToolCall(id='w1', name='save_rules', arguments=VALID),
@@ -327,7 +332,6 @@ VALID = {'rules': [rule(1, RULE)]}
         ),
     ],
     ids=[
-        'text-only',
         'wrong-tool',
         'two-calls',
         'no-rules',
@@ -828,7 +832,6 @@ VALID_OPS = {'operations': [operation(1, 'no-op')]}
 @pytest.mark.parametrize(
     'reply',
     [
-        ModelReply(AssistantMessage(text='no-op'), StopReason.END_TURN, Usage()),
         wants(ToolCall(id='w2', name='save_rules', arguments={'rules': []})),
         wants(
             ToolCall(id='w2', name='choose_operations', arguments=VALID_OPS),
@@ -848,7 +851,6 @@ VALID_OPS = {'operations': [operation(1, 'no-op')]}
         ),
     ],
     ids=[
-        'text-only',
         'wrong-tool',
         'two-calls',
         'no-operations',
@@ -876,6 +878,67 @@ def test_a_second_reply_that_breaks_the_schema_is_logged_changes_nothing_and_rai
     [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
     assert rejected['reason']
     assert added_events(tmp_path, trace, events, 'memory_op') == []
+
+
+# --- a reply in words (#58) ---
+
+
+def replies_in_words(second: bool) -> tuple[list[ModelReply], str]:
+    """The writer's replies before its reply in words, and the tool that call offers."""
+    return ([saves(rule(1, RULE))], 'choose_operations') if second else ([], 'save_rules')
+
+
+@pytest.mark.parametrize('second', [False, True], ids=['first-call', 'second-call'])
+def test_a_reply_in_words_gets_one_reminder_to_call_the_tool(second, tmp_path):
+    # A model may answer in words, most often when there is nothing to save, and not
+    # every model can be made to call a tool.
+    remember(tmp_path, OLD)  # so RULE is a candidate, for the second call
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+    before, tool = replies_in_words(second)
+    words = says('Nothing new to save.')
+    answer = chooses(operation(1, 'no-op')) if second else saves()
+
+    learned, writer = learn(trace, events, memory, *before, words, answer)
+
+    assert learned == [] and memory.records()[1:] == []
+    asked, reminded = writer.requests[-2:]
+    # The same conversation, so the same model, continued: append-only.
+    reminder = UserMessage(MEMORY_TOOL_REMINDER.format(tool=tool))
+    assert reminded == replace(asked, messages=(*asked.messages, words.message, reminder))
+    assert memory.has_learned_from(trace.run_id)
+    assert added_events(tmp_path, trace, events, 'memory_rejected') == []
+    requests = added_events(tmp_path, trace, events, 'model_request')
+    assert [len(r['messages']) for r in requests][-2:] == [1, 3]
+
+
+@pytest.mark.parametrize('second', [False, True], ids=['first-call', 'second-call'])
+def test_a_second_reply_in_words_raises_and_leaves_the_run_unmarked(second, tmp_path):
+    remember(tmp_path, OLD)
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+    before, tool = replies_in_words(second)
+    words = says('Nothing new to save.')
+
+    # One reminder only: a third request would find no scripted reply.
+    with pytest.raises(ModelError, match=f'not one {tool} call'):
+        learn(trace, events, memory, *before, words, words)
+
+    assert not memory.has_learned_from(trace.run_id)
+    assert [r.text for r in memory.records()] == [OLD]
+    [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
+    assert rejected['reason']
+
+
+@pytest.mark.parametrize(
+    'stop', [StopReason.REFUSAL, StopReason.MAX_TOKENS], ids=['refused', 'cut-off']
+)
+def test_a_refused_or_cut_off_reply_gets_no_reminder(stop, tmp_path):
+    # Asking again won't change a refusal, and a reply cut off ran out of room.
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+
+    with pytest.raises(ModelError):
+        learn(trace, events, memory, says('I cannot help with that.', stop))
+
+    assert not memory.has_learned_from(trace.run_id)
 
 
 @pytest.mark.parametrize(
