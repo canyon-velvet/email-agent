@@ -676,7 +676,8 @@ def test_an_operation_the_code_does_not_allow_is_rejected_and_logged(chosen, tmp
     assert rejected['operation'] == {'record': None, 'rule': None, **chosen}
     assert rejected['reason']
     # A real candidate's rule goes unsaved, so the rejection names it, to be shown (#59).
-    assert rejected.get('rule') == (rule(1, RULE) if chosen['candidate'] == 1 else None)
+    named = {key: value for key, value in rejected.items() if key == 'rule'}
+    assert named == ({'rule': rule(1, RULE)} if chosen['candidate'] == 1 else {})
     assert added_events(tmp_path, trace, events, 'memory_op') == []
 
 

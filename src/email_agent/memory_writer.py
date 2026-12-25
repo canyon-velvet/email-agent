@@ -143,7 +143,7 @@ def learn_rules(
     from. `trace` gets each model request and reply, then a `memory_op` event for each
     operation, and a `memory_rejected` event for each one rejected and each candidate
     the second reply leaves out: it's the run's own trace after triage, a new run's for
-    memory learn.
+    memory learn. A rejection names a `rule` exactly when that rule goes unsaved.
 
     Raises RoutingError, before sending a request, if no model in `router` may see what
     it holds, and ModelError if a model call fails or replies with something the writer
