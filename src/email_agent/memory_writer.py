@@ -10,6 +10,7 @@
         the model picks add, update or delete one of those records, or no-op
       apply the first operation for each candidate if the code allows it; reject and log
         the rest, and each candidate left out
+      a reply in words gets one reminder to call the tool, in the same conversation
       a reply that doesn't fit its schema raises ModelError; nothing more changes
       once the writer finishes, memory marks the run learned from
 
@@ -31,7 +32,7 @@ isn't: its rule was deleted, so its search finds nothing, and the withdrawal its
 """
 
 from collections.abc import Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
@@ -39,11 +40,20 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationErr
 from email_agent.agent import as_json
 from email_agent.mail.mail_provider import DataOrigin
 from email_agent.memory import MemoryChange, MemoryRecord, MemoryStore, RecordNotFoundError
-from email_agent.model import ModelError, ModelRequest, StopReason, ToolSchema, UserMessage
+from email_agent.model import (
+    ModelClient,
+    ModelError,
+    ModelReply,
+    ModelRequest,
+    StopReason,
+    ToolSchema,
+    UserMessage,
+)
 from email_agent.prompts import (
     MEMORY_RECONCILE_CANDIDATE,
     MEMORY_RECONCILE_PROMPT,
     MEMORY_RECONCILE_RECORD,
+    MEMORY_TOOL_REMINDER,
     MEMORY_WRITER_ANSWER,
     MEMORY_WRITER_PROMPT,
 )
@@ -302,11 +312,40 @@ def _ask[M: BaseModel](
 ) -> tuple[M, RoutingDecision]:
     """Route and send `request`, trace both sides, and read its one tool call as `schema`.
 
+    A reply in words, with no tool call, gets one reminder to call the tool: the model
+    may say there is nothing to save, and not every model can be made to call a tool
+    (#58). The reminder continues the conversation with the same model, so it adds
+    nothing to route.
+
     Raises ModelError, after a `memory_rejected` event, if the reply isn't exactly one
     call to the request's tool, or the call breaks the schema: a reply the writer can't
     use is a failed call, so the run isn't marked learned from.
     """
     client, decision = router.route(origins)
+    reply = _send(client, decision, request, trace)
+    tool = request.tools[0].name
+    # Not after a refusal, which asking again won't change, or a reply cut off.
+    if reply.stop_reason == StopReason.END_TURN and not reply.message.tool_calls:
+        reminder = UserMessage(MEMORY_TOOL_REMINDER.format(tool=tool))
+        request = replace(request, messages=(*request.messages, reply.message, reminder))
+        reply = _send(client, decision, request, trace)
+    calls = reply.message.tool_calls
+    if reply.stop_reason != StopReason.TOOL_USE or len(calls) != 1 or calls[0].name != tool:
+        reason = f'The reply was not one {tool} call.'
+        trace.append('memory_rejected', {'reason': reason})
+        raise ModelError(reason)
+    try:
+        return schema.model_validate(calls[0].arguments), decision
+    except ValidationError as e:
+        reason = f'The {tool} call broke the schema: {e}'
+        trace.append('memory_rejected', {'reason': reason})
+        raise ModelError(reason) from None
+
+
+def _send(
+    client: ModelClient, decision: RoutingDecision, request: ModelRequest, trace: Trace
+) -> ModelReply:
+    """Send `request` to `client`, and trace the request and the reply."""
     trace.append(
         'model_request',
         {
@@ -325,18 +364,7 @@ def _ask[M: BaseModel](
             'usage': asdict(reply.usage),
         },
     )
-    tool = request.tools[0].name
-    calls = reply.message.tool_calls
-    if reply.stop_reason != StopReason.TOOL_USE or len(calls) != 1 or calls[0].name != tool:
-        reason = f'The reply was not one {tool} call.'
-        trace.append('memory_rejected', {'reason': reason})
-        raise ModelError(reason)
-    try:
-        return schema.model_validate(calls[0].arguments), decision
-    except ValidationError as e:
-        reason = f'The {tool} call broke the schema: {e}'
-        trace.append('memory_rejected', {'reason': reason})
-        raise ModelError(reason) from None
+    return reply
 
 
 class _Rejected(Exception):
