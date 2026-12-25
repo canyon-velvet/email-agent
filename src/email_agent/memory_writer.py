@@ -3,6 +3,7 @@
     learn_rules(the run's trace events) -> every change it made to memory
       find each answered question, and its message's sender and subject
       no answers, or memory has already learned from this run: no model call
+      one writer at a time: another waits, and on the same run then finds it learned from
       call 1: ask a model to word each lasting preference as a rule
       keep each rule that cites one of the run's answers; reject and log the rest
       search memory's rules for each rule (never facts); add at once each that finds none
@@ -38,7 +39,13 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationErr
 
 from email_agent.agent import as_json
 from email_agent.mail.mail_provider import DataOrigin
-from email_agent.memory import MemoryChange, MemoryRecord, MemoryStore, RecordNotFoundError
+from email_agent.memory import (
+    MemoryChange,
+    MemoryRecord,
+    MemoryStore,
+    RecordChangedError,
+    RecordNotFoundError,
+)
 from email_agent.model import ModelError, ModelRequest, StopReason, ToolSchema, UserMessage
 from email_agent.prompts import (
     MEMORY_RECONCILE_CANDIDATE,
@@ -126,6 +133,11 @@ CHOOSE_OPERATIONS = ToolSchema(
 )
 
 
+def writer_credit(run_id: str) -> str:
+    """Who the change log credits with each change learned from the run `run_id`."""
+    return f'memory writer, run {run_id}'
+
+
 def learn_rules(
     events: Sequence[TraceEvent],
     *,
@@ -139,7 +151,8 @@ def learn_rules(
 
     `events` are the run `run_id`'s, and the change log credits each change to it. A run
     without answers sends nothing; so does one memory has already learned from, and
-    nothing changes. Otherwise, once the writer finishes, the run is marked learned
+    nothing changes. One writer at a time learns into a store: another waits, then
+    checks. Otherwise, once the writer finishes, the run is marked learned
     from. `trace` gets each model request and reply, then a `memory_op` event for each
     operation, and a `memory_rejected` event for each one rejected and each candidate
     the second reply leaves out: it's the run's own trace after triage, a new run's for
@@ -151,15 +164,34 @@ def learn_rules(
     added before it stay in memory and its change log, but aren't returned.
     """
     answers, emails = _read_run(events)
-    if not answers or memory.has_learned_from(run_id):
+    if not answers:
         return []
+    # Two writers on one run, such as memory learn while triage still learns from it,
+    # would both apply its answers: the second waits, then finds it learned from (#55).
+    with memory.learning_lock():
+        if memory.has_learned_from(run_id):
+            return []
+        return _learn(answers, emails, events, router, memory, trace, search_limit, run_id)
+
+
+def _learn(
+    answers: dict[int, dict[str, Any]],
+    emails: dict[str, dict[str, Any]],
+    events: Sequence[TraceEvent],
+    router: ModelRouter,
+    memory: MemoryStore,
+    trace: Trace,
+    search_limit: int,
+    run_id: str,
+) -> list[MemoryChange]:
+    """learn_rules, once it holds the learning lock and the run is yet to be learned from."""
     # The agent wrote each question after reading whatever it had read so far, so the
     # request is as sensitive as anything in the run.
     origins = [e.payload['origin'] for e in events if e.type == 'tool_output']
     request = _rules_request(answers, emails)
     proposals, decision = _ask(router, origins, request, RuleProposals, trace)
 
-    by = f'memory writer, run {run_id}'
+    by = writer_credit(run_id)
     learned: list[MemoryChange] = []
     pending: list[tuple[ProposedRule, list[MemoryRecord], dict[str, Any]]] = []
     for proposal in proposals.rules:
@@ -174,7 +206,9 @@ def learn_rules(
             )
             continue
         # Only the user's rules are the writer's to change, never facts read in email.
-        found = [r for r in memory.search(proposal.rule, limit=search_limit) if r.type == 'rule']
+        # Not a use, so not counted: the agent didn't follow these rules (#55).
+        found = memory.search(proposal.rule, limit=search_limit, count=False)
+        found = [r for r in found if r.type == 'rule']
         if found:
             pending.append((proposal, found, ans))
             continue
@@ -356,22 +390,29 @@ def _apply(
     """Apply `operation` to the candidate `rule`, and return the change: None for a no-op.
 
     Raises _Rejected unless an update or delete names a record in `found`, the records
-    shown with this candidate, and that record still exists; an update also needs text.
+    shown with this candidate, and that record still exists as it was shown: changed
+    since, by you or an earlier operation, it would be overwritten. An update also
+    needs text.
     """
     if operation.op == 'no-op':
         return None
     if operation.op == 'add':
         return _add(memory, rule, origin, why=why, by=by)
-    if operation.record not in [r.id for r in found]:
+    shown = next((r for r in found if r.id == operation.record), None)
+    if shown is None:
         raise _Rejected(f'Record {operation.record} was not shown with this candidate.')
     try:
         if operation.op == 'delete':
-            return memory.delete(operation.record, why=why, by=by)
+            return memory.delete(shown.id, why=why, by=by, expected=shown)
         if operation.rule is None:
             raise _Rejected('An update needs the new text.')
-        return memory.update(operation.record, text=operation.rule, origin=origin, why=why, by=by)
-    except RecordNotFoundError:  # an earlier operation in this reply deleted it
-        raise _Rejected(f'Record {operation.record} no longer exists.') from None
+        return memory.update(
+            shown.id, text=operation.rule, origin=origin, why=why, by=by, expected=shown
+        )
+    except RecordNotFoundError:  # deleted since: by an earlier operation, or by you
+        raise _Rejected(f'Record {shown.id} no longer exists.') from None
+    except RecordChangedError:
+        raise _Rejected(f'Record {shown.id} changed after it was shown.') from None
 
 
 def _add(memory: MemoryStore, rule: str, origin: DataOrigin, *, why: str, by: str) -> MemoryChange:

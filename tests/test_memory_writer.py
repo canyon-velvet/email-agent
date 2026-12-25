@@ -7,6 +7,8 @@ what the writer's model is sent, where it goes, and what reaches memory, the cha
 log and the trace.
 """
 
+import threading
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,7 @@ from email_agent.model import (
     AssistantMessage,
     ModelError,
     ModelReply,
+    ModelRequest,
     ScriptedModelClient,
     ScriptExhaustedError,
     StopReason,
@@ -230,7 +233,8 @@ def test_a_run_without_answers_makes_no_model_call_and_learns_nothing(asks, answ
 
     assert learned == [] and writer.requests == []
     assert memory.records() == []
-    assert not (tmp_path / 'memory.db').exists()  # nothing to learn, so nothing written
+    # Nothing to learn, so nothing written: no store, and no lock beside it (#55).
+    assert list(tmp_path.glob('memory.db*')) == []
     assert read_trace(tmp_path / 'traces', trace.run_id) == events
 
 
@@ -1050,6 +1054,137 @@ def test_a_run_refused_by_routing_is_left_to_learn_from_again(tmp_path):
         learn(trace, events, memory, saves(rule(1, RULE)))
 
     assert not memory.has_learned_from(trace.run_id)
+
+
+# --- you and other writers, at the same time (#55) ---
+
+
+class Meanwhile(ScriptedModelClient):
+    """A scripted model that, while it works on request number `at`, runs `meanwhile`."""
+
+    def __init__(self, replies: list[ModelReply], at: int, meanwhile: Callable[[], object]):
+        super().__init__(replies)
+        self._at, self._meanwhile = at, meanwhile
+
+    def complete(self, request: ModelRequest) -> ModelReply:
+        if len(self.requests) + 1 == self._at:
+            self._meanwhile()
+        return super().complete(request)
+
+
+def learn_with(writer: ScriptedModelClient, trace: Trace, events, memory, run_id: str = ''):
+    return learn_rules(
+        events,
+        router=ModelRouter({'cloud': writer}),
+        memory=memory,
+        trace=trace,
+        run_id=run_id or trace.run_id,
+        search_limit=5,
+    )
+
+
+@pytest.mark.parametrize(
+    'chosen',
+    [operation(1, 'update', record=1, rule=MERGED), operation(1, 'delete', record=1)],
+    ids=['update', 'delete'],
+)
+def test_the_writer_never_overwrites_an_edit_you_made_while_it_waited(chosen, tmp_path):
+    old = remember(tmp_path, OLD)  # record 1, which the reply names
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+    yours = 'Archive failed-build notifications from CI Bot, except on main.'
+
+    def memory_edit() -> None:
+        memory.update(old.id, text=yours, why='Edited with memory edit.', by='memory edit')
+
+    writer = Meanwhile([saves(rule(1, RULE)), chooses(chosen)], at=2, meanwhile=memory_edit)
+    learned = learn_with(writer, trace, events, memory)
+
+    assert learned == []
+    assert [r.text for r in memory.records()] == [yours]
+    assert memory.changes()[-1].by == 'memory edit'
+    [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
+    assert 'changed' in rejected['reason'] and rejected['operation']['op'] == chosen['op']
+
+
+@pytest.mark.parametrize('record', [1, 2])
+def test_an_update_to_either_of_two_rules_shown_goes_ahead(record, tmp_path):
+    # Each is checked against itself as shown, not against the other shown with it.
+    remember(tmp_path, OLD)
+    remember(tmp_path, 'Archive failed-build notifications from CI Bot on main.')
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+    chosen = operation(1, 'update', record=record, rule=MERGED)
+
+    learned, _ = learn(trace, events, memory, saves(rule(1, RULE)), chooses(chosen))
+
+    assert [(c.action, c.record_id) for c in learned] == [('update', record)]
+
+
+def test_a_record_an_earlier_operation_updated_is_not_updated_again(tmp_path):
+    # Both rules found the record as it was: the second update was chosen without the
+    # first's text, so it would undo it.
+    old = remember(tmp_path, OLD)
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+
+    learned, _ = learn(
+        trace,
+        events,
+        memory,
+        saves(rule(1, RULE), rule(1, STOP)),
+        chooses(
+            operation(1, 'update', record=old.id, rule=MERGED),
+            operation(2, 'update', record=old.id, rule=STOP),
+        ),
+    )
+
+    assert [r.text for r in memory.records()] == [MERGED]
+    assert [c.action for c in learned] == ['update']
+    [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
+    assert rejected['operation']['candidate'] == 2 and 'changed' in rejected['reason']
+
+
+def test_a_second_writer_on_the_same_run_waits_then_learns_nothing(tmp_path):
+    # `memory learn` on a run whose triage is still learning from it.
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+    asked, answer = threading.Event(), threading.Event()
+
+    def think() -> None:
+        asked.set()
+        answer.wait(5)
+
+    first = Meanwhile([saves(rule(1, RULE))], at=1, meanwhile=think)
+    second = ScriptedModelClient([saves(rule(1, RULE))])
+    learned: dict[str, list[MemoryChange]] = {}
+    run_id = trace.run_id
+
+    def run(name: str, writer: ScriptedModelClient, trace: Trace) -> None:
+        learned[name] = learn_with(writer, trace, events, memory, run_id=run_id)
+
+    triage_learns = threading.Thread(target=run, args=('triage', first, trace), daemon=True)
+    triage_learns.start()
+    assert asked.wait(5)
+    own_run = start_run(tmp_path / 'traces')  # memory learn's own run
+    learns_again = threading.Thread(target=run, args=('again', second, own_run), daemon=True)
+    learns_again.start()
+    learns_again.join(0.3)  # time enough to send a request, if nothing held it back
+    assert second.requests == []
+    answer.set()
+    triage_learns.join(5)
+    learns_again.join(5)
+
+    assert [r.text for r in memory.records()] == [RULE]
+    assert [c.action for c in learned['triage']] == ['add']
+    assert learned['again'] == [] and second.requests == []
+
+
+def test_the_writers_searches_are_not_counted_as_uses(tmp_path):
+    # It searches to compare rules; the agent didn't use them.
+    remember(tmp_path, OLD)
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+
+    learn(trace, events, memory, saves(rule(1, RULE)), chooses(operation(1, 'no-op')))
+
+    [record] = memory.records()
+    assert record.usage_count == 0
 
 
 @pytest.mark.parametrize('second', [False, True], ids=['added-at-once', 'after-a-second-call'])
