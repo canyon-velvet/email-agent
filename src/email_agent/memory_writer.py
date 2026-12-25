@@ -10,7 +10,8 @@
         the model picks add, update or delete one of those records, or no-op
       apply the first operation for each candidate if the code allows it; reject and log
         the rest, and each candidate left out
-      a reply in words gets one reminder to call the tool, in the same conversation
+      a reply in words, to either call, gets one reminder to call the tool, in the same
+        conversation
       a reply that doesn't fit its schema raises ModelError; nothing more changes
       once the writer finishes, memory marks the run learned from
 
@@ -317,14 +318,15 @@ def _ask[M: BaseModel](
     (#58). The reminder continues the conversation with the same model, so it adds
     nothing to route.
 
-    Raises ModelError, after a `memory_rejected` event, if the reply isn't exactly one
-    call to the request's tool, or the call breaks the schema: a reply the writer can't
-    use is a failed call, so the run isn't marked learned from.
+    Raises ModelError, after a `memory_rejected` event, if the last reply isn't exactly
+    one call to the request's tool, or the call breaks the schema: a reply the writer
+    can't use is a failed call, so the run isn't marked learned from.
     """
     client, decision = router.route(origins)
     reply = _send(client, decision, request, trace)
     tool = request.tools[0].name
-    # Not after a refusal, which asking again won't change, or a reply cut off.
+    # Not after a refusal, which asking again won't change, or a reply that ran out of
+    # room. A reply with tool calls would need their results first, so it gets none either.
     if reply.stop_reason == StopReason.END_TURN and not reply.message.tool_calls:
         reminder = UserMessage(MEMORY_TOOL_REMINDER.format(tool=tool))
         request = replace(request, messages=(*request.messages, reply.message, reminder))

@@ -895,7 +895,13 @@ def test_a_reply_in_words_gets_one_reminder_to_call_the_tool(second, tmp_path):
     remember(tmp_path, OLD)  # so RULE is a candidate, for the second call
     trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
     before, tool = replies_in_words(second)
-    words = says('Nothing new to save.')
+    # Sent back as it came, so Claude's thinking blocks go with it.
+    words = replace(
+        says('Nothing new to save.'),
+        message=AssistantMessage(
+            text='Nothing new to save.', provider_data={'claude_content': ['as it came']}
+        ),
+    )
     answer = chooses(operation(1, 'no-op')) if second else saves()
 
     learned, writer = learn(trace, events, memory, *before, words, answer)
@@ -909,10 +915,13 @@ def test_a_reply_in_words_gets_one_reminder_to_call_the_tool(second, tmp_path):
     assert added_events(tmp_path, trace, events, 'memory_rejected') == []
     requests = added_events(tmp_path, trace, events, 'model_request')
     assert [len(r['messages']) for r in requests][-2:] == [1, 3]
+    after = read_trace(tmp_path / 'traces', trace.run_id)
+    model_events = [e.type for e in after if e.type.startswith('model_')]
+    assert model_events[-4:] == ['model_request', 'model_reply'] * 2
 
 
 @pytest.mark.parametrize('second', [False, True], ids=['first-call', 'second-call'])
-def test_a_second_reply_in_words_raises_and_leaves_the_run_unmarked(second, tmp_path):
+def test_a_reply_in_words_after_the_reminder_raises_and_leaves_the_run_unmarked(second, tmp_path):
     remember(tmp_path, OLD)
     trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
     before, tool = replies_in_words(second)
@@ -929,10 +938,12 @@ def test_a_second_reply_in_words_raises_and_leaves_the_run_unmarked(second, tmp_
 
 
 @pytest.mark.parametrize(
-    'stop', [StopReason.REFUSAL, StopReason.MAX_TOKENS], ids=['refused', 'cut-off']
+    'stop',
+    [StopReason.REFUSAL, StopReason.MAX_TOKENS, StopReason.CONTEXT_WINDOW_EXCEEDED],
+    ids=['refused', 'cut-off', 'out-of-context'],
 )
 def test_a_refused_or_cut_off_reply_gets_no_reminder(stop, tmp_path):
-    # Asking again won't change a refusal, and a reply cut off ran out of room.
+    # Asking again won't change a refusal, and the others ran out of room.
     trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
 
     with pytest.raises(ModelError):
