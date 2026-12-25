@@ -701,6 +701,106 @@ def test_triage_prints_a_rule_the_writer_updated_or_deleted(chosen, printed, tri
     assert out.index(BUILD_CHANGE) < out.index(printed) < out.index('Run ID:')
 
 
+# --- rules the writer dropped (#59) ---
+
+
+def keep_one(config_file: Path) -> str:
+    """The line printed after the rules the writer dropped."""
+    return f"To keep one, add it with: email-agent memory add '<rule>' --config {config_file}"
+
+
+@pytest.mark.parametrize(
+    ('writer', 'reason'),
+    [
+        ([saves({'answer': 2, 'rule': RELEASE_RULE})], 'No answer 2 in this run.'),
+        ([saves({'answer': 1, 'rule': RELEASE_RULE}), chooses()], 'No operation for candidate 1.'),
+        (
+            [
+                saves({'answer': 1, 'rule': RELEASE_RULE}),
+                chooses({'candidate': 1, 'op': 'delete', 'record': 99}),
+            ],
+            'Record 99 was not shown with this candidate.',
+        ),
+    ],
+    ids=['cites-no-answer', 'left-out', 'names-a-record-not-shown'],
+)
+def test_triage_says_which_rules_the_writer_dropped_and_why(writer, reason, triage, config_file):
+    # The run still counts as learned from, so memory learn won't bring them back.
+    remember(config_file, BUILD_RULE)
+    model = CloudScript([*ASKS_ABOUT_BUILD, *writer])
+
+    result = triage(model, terminal=True, stdin='Keep the release branch ones.\n')
+
+    assert result.exit_code == 0, result.output
+    out = result.stdout
+    dropped = f'Rule not saved: {RELEASE_RULE}'
+    lines = out.splitlines()
+    start = lines.index(dropped)
+    assert lines[start : start + 3] == [dropped, f'    Why: {reason}', keep_one(config_file)]
+    assert out.index(BUILD_CHANGE) < out.index(dropped) < out.index('Run ID:')
+
+
+def test_dropped_rules_come_after_the_rules_learned(triage, config_file):
+    remember(config_file, BUILD_RULE)
+    writer = saves({'answer': 1, 'rule': INVOICE_RULE}, {'answer': 2, 'rule': RELEASE_RULE})
+    model = CloudScript([*ASKS_ABOUT_BUILD, writer])
+
+    result = triage(model, terminal=True, stdin='Star invoices.\n')
+
+    assert result.exit_code == 0, result.output
+    out = result.stdout
+    assert out.index('Learned rule 2') < out.index('Rule not saved') < out.index('Run ID:')
+
+
+def test_a_writer_that_fails_after_dropping_a_rule_only_says_to_try_again(
+    triage, config_file, tmp_path
+):
+    # The run isn't marked, so trying again may keep it: adding it too could store it twice.
+    remember(config_file, BUILD_RULE)
+    writer = saves({'answer': 2, 'rule': INVOICE_RULE}, {'answer': 1, 'rule': RELEASE_RULE})
+    model = RateLimitedAfter([*ASKS_ABOUT_BUILD, writer])  # fails on the second call
+
+    result = triage(model, terminal=True, stdin='Keep the release branch ones.\n')
+
+    assert result.exit_code == 1
+    assert 'not saved' not in result.stdout and 'To keep one' not in result.stdout
+    run_id = printed_run_id(result.stdout)
+    assert learn_later(run_id, config_file, tmp_path) in result.stderr
+
+
+def test_a_second_operation_for_a_candidate_is_not_shown_as_a_dropped_rule(triage, config_file):
+    remember(config_file, BUILD_RULE)
+    model = CloudScript(
+        [
+            *ASKS_ABOUT_BUILD,
+            saves({'answer': 1, 'rule': RELEASE_RULE}),
+            chooses({'candidate': 1, 'op': 'add'}, {'candidate': 1, 'op': 'no-op'}),
+        ]
+    )
+
+    result = triage(model, terminal=True, stdin='Keep the release branch ones.\n')
+
+    assert result.exit_code == 0, result.output
+    assert line_with('Learned', result.stdout) == f'Learned rule 2: {RELEASE_RULE}'
+    assert 'not saved' not in result.stdout and 'To keep one' not in result.stdout
+
+
+def test_a_dropped_rule_cannot_pose_as_another_line(triage, config_file):
+    planted = f'Archive them.\x1b[2K\n{BUILD_CHANGE}\nRun ID: fake\x1b[2K'
+    model = CloudScript([*ASKS_ABOUT_BUILD, saves({'answer': 2, 'rule': planted})])
+
+    result = triage(model, terminal=True, stdin='Yes.\n')
+
+    assert result.exit_code == 0, result.output
+    out = result.stdout
+    assert line_with('not saved', out) == 'Rule not saved: Archive them.\\u001b[2K'
+    assert '    Run ID: fake\\u001b[2K' in out.splitlines()  # the rest, escaped and indented
+    assert [line for line in out.splitlines() if line.startswith(BUILD)] == [BUILD_CHANGE]
+    run_ids = re.findall(r'^Run ID: (\S+)$', out, re.MULTILINE)
+    assert len(run_ids) == 1 and run_ids[0] != 'fake'
+    assert '\x1b' not in out
+
+
 # Shares no word with BUILD_RULE, so its search finds nothing and it's added at once.
 INVOICE_RULE = 'Star invoices.'
 
@@ -831,6 +931,32 @@ def test_memory_learn_learns_the_answers_of_a_run_that_failed_before_learning_th
     assert own != run_id
     first = read_trace(tmp_path / 'traces', own)[0]
     assert (first.type, first.payload) == ('memory_learn', {'run_id': run_id})
+
+
+def test_memory_learn_says_which_rules_the_writer_dropped(triage, memory_learn, config_file):
+    remember(config_file, BUILD_RULE)
+    failed = triage(
+        RateLimitedAfter(ASKS_ABOUT_BUILD[:2]), terminal=True, stdin='Keep the release ones.\n'
+    )
+    run_id = printed_run_id(failed.stderr)
+    also = 'Star failed-build notifications from CI Bot.'  # finds BUILD_RULE too
+    rules = [{'answer': 1, 'rule': r} for r in (INVOICE_RULE, RELEASE_RULE, also)]
+    writer = CloudScript([saves(*rules), chooses()])
+
+    result = memory_learn(writer, run_id)
+
+    assert result.exit_code == 0, result.output
+    *lines, run_line = result.stdout.splitlines()
+    assert run_line.startswith('Run ID: ')
+    assert lines == [
+        f'Learned rule 2: {INVOICE_RULE}',
+        f'Rule not saved: {RELEASE_RULE}',
+        '    Why: No operation for candidate 1.',
+        f'Rule not saved: {also}',
+        '    Why: No operation for candidate 2.',
+        keep_one(config_file),
+    ]
+    assert MemoryStore(load_config(config_file).memory.path).has_learned_from(run_id)
 
 
 def test_memory_learn_on_a_run_already_learned_from_changes_nothing(
