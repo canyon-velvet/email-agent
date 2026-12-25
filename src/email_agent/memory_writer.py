@@ -191,6 +191,7 @@ def learn_rules(
     chosen, decision = _ask(router, origins + shown, _reconcile_request(pending), Operations, trace)
     handled: set[int] = set()  # one operation per candidate: its first, even if rejected
     for operation in chosen.operations:
+        rejected: dict[str, Any] = {'operation': operation.model_dump()}
         try:
             # Check before indexing: pending[0 - 1] and pending[-1 - 1] are valid Python.
             if not 1 <= operation.candidate <= len(pending):
@@ -199,11 +200,13 @@ def learn_rules(
                 raise _Rejected(f'Candidate {operation.candidate} already has an operation.')
             handled.add(operation.candidate)
             proposal, found, ans = pending[operation.candidate - 1]
+            # From here, a rejection uses up the candidate's turn: its rule goes unsaved.
+            rejected['rule'] = proposal.model_dump()
             change = _apply(
                 memory, operation, proposal.rule, found, decision.tag, why=_why(ans), by=by
             )
         except _Rejected as e:
-            trace.append('memory_rejected', {'reason': str(e), 'operation': operation.model_dump()})
+            trace.append('memory_rejected', {'reason': str(e), **rejected})
             continue
         _log(trace, operation.op, proposal, ans, change)
         if change is not None:

@@ -479,6 +479,7 @@ def triage(
         config.memory.search_limit,
     )
     _echo_learned(learned)
+    _echo_dropped(trace_dir, trace.run_id, config_path)
     _echo(f'Run ID: {trace.run_id}')
 
     if run.result.status != 'end_turn':
@@ -544,6 +545,7 @@ def memory_learn(
     router = ModelRouter({writer.destination: writer})
     learned, error = _learn(events, run_id, router, memory, trace, config.memory.search_limit)
     _echo_learned(learned)
+    _echo_dropped(trace_dir, trace.run_id, config_path)
     if not learned and error is None:
         # It finished, but nothing came of the answers: no lasting preference, every
         # rule rejected, or memory already said it.
@@ -593,6 +595,31 @@ def _echo_learned(learned: list[MemoryChange]) -> None:
         if rest:
             # Indented, so a rule's text can't pose as a change or the run ID.
             _echo(rest, indent='    ')
+
+
+def _echo_dropped(trace_dir: Path, run_id: str, config_path: Path) -> None:
+    """Print each rule the memory writer dropped, and why, from run `run_id`'s trace.
+
+    The run still counts as learned from, so memory learn won't bring them back: a
+    rule you want, you add yourself.
+    """
+    # A rejection without a rule lost none: a second operation for a candidate, or a
+    # reply the writer couldn't use, which the error reports.
+    dropped = [
+        e.payload
+        for e in read_trace(trace_dir, run_id)
+        if e.type == 'memory_rejected' and 'rule' in e.payload
+    ]
+    for rejection in dropped:
+        first, _, rest = rejection['rule']['rule'].partition('\n')
+        _echo(f'Rule not saved: {first}')
+        if rest:
+            # Indented, so the model's words can't pose as another line.
+            _echo(rest, indent='    ')
+        _echo(f'Why: {rejection["reason"]}', indent='    ')
+    if dropped:
+        command = f"email-agent memory add '<rule>' --config {shlex.quote(str(config_path))}"
+        _echo(f'To keep one, add it with: {command}')
 
 
 def _echo_learning_error(
