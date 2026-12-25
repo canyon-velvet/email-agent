@@ -22,7 +22,7 @@ from email_agent.memory import (
     NotAMemoryStoreError,
     RecordNotFoundError,
 )
-from email_agent.memory_writer import has_answers, learn_rules
+from email_agent.memory_writer import has_answers, learn_rules, writer_credit
 from email_agent.model import ModelError
 from email_agent.router import ModelRouter, RoutingError
 from email_agent.trace import (
@@ -564,9 +564,8 @@ def _learn(
 ) -> tuple[list[MemoryChange], RoutingError | ModelError | None]:
     """Run the memory writer on run `run_id`'s events: the changes it made, and its error."""
     logged = len(memory.changes())
-    error = None
     try:
-        learn_rules(
+        learned = learn_rules(
             events,
             run_id=run_id,
             router=router,
@@ -575,10 +574,13 @@ def _learn(
             search_limit=search_limit,
         )
     except (RoutingError, ModelError) as e:
-        error = e
-    # From the change log, not learn_rules's return value: if the writer's second call
-    # fails, the rules it added before that call are stored, so they're shown too.
-    return memory.changes()[logged:], error
+        # If the writer's second call fails, the rules it added before that call are
+        # stored but not returned, so they come from the change log: only those credited
+        # to this run, as memory edit, or a writer this one waited for, may have changed
+        # memory meanwhile (#55).
+        mine = writer_credit(run_id)
+        return [c for c in memory.changes()[logged:] if c.by == mine], e
+    return learned, None
 
 
 def _echo_learned(learned: list[MemoryChange]) -> None:

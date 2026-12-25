@@ -280,10 +280,10 @@ class MemoryStore:
         Matching ignores case and word endings ("newsletter" finds "newsletters"), and
         ranks by BM25: records that match more of the words, and rarer ones, come first.
         Every word is searched as a plain word, so quotes and search operators in the
-        query can't break it. Each record returned has its usage count raised, unless
-        `count` is false, as for a search that isn't a use, and comes back with its
-        count, read in the same transaction that counted it, so a record deleted
-        meanwhile is left out. Raising it is not a change to what memory says, so
+        query can't break it. Each record returned has its usage count raised, and comes
+        back with the new count, read in the same transaction that counted it, so a
+        record deleted meanwhile is left out; with `count` false, as for a search that
+        isn't a use, no count is raised. Raising it is not a change to what memory says, so
         it isn't logged and leaves `updated_at` alone. A query with no words, or a store not
         made yet, gives no records; a file that isn't a store raises NotAMemoryStoreError.
         """
@@ -349,6 +349,7 @@ class MemoryStore:
         folder if need be; taking it makes no store. The system releases it when the
         holder closes the file, or exits, even by a crash, so memory is never left
         locked. Only writers take it: `memory edit` and the agent's searches don't wait.
+        It isn't reentrant: a holder that asks for it again waits forever.
         """
         self._path.parent.mkdir(parents=True, exist_ok=True)
         with open(self._path.with_name(f'{self._path.name}.lock'), 'a') as lock:

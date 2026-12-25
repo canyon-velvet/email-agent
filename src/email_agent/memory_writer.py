@@ -3,7 +3,7 @@
     learn_rules(the run's trace events) -> every change it made to memory
       find each answered question, and its message's sender and subject
       no answers, or memory has already learned from this run: no model call
-      one writer at a time: a second waits, then finds the run learned from
+      one writer at a time: another waits, and on the same run then finds it learned from
       call 1: ask a model to word each lasting preference as a rule
       keep each rule that cites one of the run's answers; reject and log the rest
       search memory's rules for each rule (never facts); add at once each that finds none
@@ -133,6 +133,11 @@ CHOOSE_OPERATIONS = ToolSchema(
 )
 
 
+def writer_credit(run_id: str) -> str:
+    """Who the change log credits with each change learned from the run `run_id`."""
+    return f'memory writer, run {run_id}'
+
+
 def learn_rules(
     events: Sequence[TraceEvent],
     *,
@@ -186,7 +191,7 @@ def _learn(
     request = _rules_request(answers, emails)
     proposals, decision = _ask(router, origins, request, RuleProposals, trace)
 
-    by = f'memory writer, run {run_id}'
+    by = writer_credit(run_id)
     learned: list[MemoryChange] = []
     pending: list[tuple[ProposedRule, list[MemoryRecord], dict[str, Any]]] = []
     for proposal in proposals.rules:

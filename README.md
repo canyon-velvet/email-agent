@@ -7,6 +7,7 @@ An email agent on a home-built harness from scratch: agent loop, tools, context 
 ## Requirements
 
 - [uv](https://docs.astral.sh/uv/), which installs Python 3.12 if you don't have it
+- macOS or Linux: memory's lock, which keeps two memory writers apart, uses `fcntl`
 
 ## Setup
 

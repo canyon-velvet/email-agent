@@ -1106,6 +1106,19 @@ def test_the_writer_never_overwrites_an_edit_you_made_while_it_waited(chosen, tm
     assert 'changed' in rejected['reason'] and rejected['operation']['op'] == chosen['op']
 
 
+@pytest.mark.parametrize('record', [1, 2])
+def test_an_update_to_either_of_two_rules_shown_goes_ahead(record, tmp_path):
+    # Each is checked against itself as shown, not against the other shown with it.
+    remember(tmp_path, OLD)
+    remember(tmp_path, 'Archive failed-build notifications from CI Bot on main.')
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+    chosen = operation(1, 'update', record=record, rule=MERGED)
+
+    learned, _ = learn(trace, events, memory, saves(rule(1, RULE)), chooses(chosen))
+
+    assert [(c.action, c.record_id) for c in learned] == [('update', record)]
+
+
 def test_a_record_an_earlier_operation_updated_is_not_updated_again(tmp_path):
     # Both rules found the record as it was: the second update was chosen without the
     # first's text, so it would undo it.
@@ -1141,11 +1154,11 @@ def test_a_second_writer_on_the_same_run_waits_then_learns_nothing(tmp_path):
     first = Meanwhile([saves(rule(1, RULE))], at=1, meanwhile=think)
     second = ScriptedModelClient([saves(rule(1, RULE))])
     learned: dict[str, list[MemoryChange]] = {}
+    run_id = trace.run_id
 
     def run(name: str, writer: ScriptedModelClient, trace: Trace) -> None:
         learned[name] = learn_with(writer, trace, events, memory, run_id=run_id)
 
-    run_id = trace.run_id
     triage_learns = threading.Thread(target=run, args=('triage', first, trace), daemon=True)
     triage_learns.start()
     assert asked.wait(5)

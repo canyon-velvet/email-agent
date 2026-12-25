@@ -9,6 +9,7 @@ import dataclasses
 import re
 import sqlite3
 import subprocess
+import sys
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -379,6 +380,35 @@ def test_the_learning_lock_is_released_when_its_holder_raises(tmp_path):
     threading.Thread(target=again, daemon=True).start()
 
     assert got_in.wait(5)
+
+
+# Run in a process of its own, as a second command would be.
+TAKES_THE_LOCK = """\
+import sys
+from pathlib import Path
+from email_agent.memory import MemoryStore
+print('asking', flush=True)
+with MemoryStore(Path(sys.argv[1])).learning_lock():
+    print('in', flush=True)
+"""
+
+
+def test_the_learning_lock_holds_off_another_process(tmp_path):
+    # triage and memory learn are separate commands: a lock only threads see won't do.
+    store = MemoryStore(tmp_path / 'memory.db')
+    with store.learning_lock():
+        other = subprocess.Popen(
+            [sys.executable, '-c', TAKES_THE_LOCK, str(tmp_path / 'memory.db')],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        assert other.stdout is not None
+        assert other.stdout.readline() == 'asking\n'
+        with pytest.raises(subprocess.TimeoutExpired):
+            other.wait(timeout=0.5)  # time enough to get in, if nothing held it back
+    out, _ = other.communicate(timeout=10)
+
+    assert (other.returncode, out) == (0, 'in\n')
 
 
 def test_the_example_config_keeps_memory_in_a_git_ignored_folder():

@@ -864,6 +864,50 @@ def test_memory_learn_learns_from_a_run_only_once(triage, memory_learn):
     assert writer.requests == []
 
 
+LUNCH_RULE = 'Leave lunch invitations unread.'  # shares no word with the other rules
+
+
+class MemoryAddMeanwhile(RateLimitedAfter):
+    """A cloud model that, while the writer waits for its first reply, lets `memory add`
+    add LUNCH_RULE: as you might, or as a writer this one waited for would have."""
+
+    def __init__(self, replies: list[ModelReply], config_file: Path) -> None:
+        super().__init__(replies)
+        self.config_file = config_file
+
+    def complete(self, request: ModelRequest) -> ModelReply:
+        if not self.requests:
+            remember(self.config_file, LUNCH_RULE)
+        return super().complete(request)
+
+
+@pytest.mark.parametrize('fails', [False, True], ids=['it-finishes', 'its-second-call-fails'])
+def test_memory_learn_shows_only_the_changes_its_writer_made(
+    fails, triage, memory_learn, config_file
+):
+    failed = triage(RateLimitedAfter(ASKS_ABOUT_BUILD), terminal=True, stdin='Yes.\n')
+    run_id = printed_run_id(failed.stdout + failed.stderr)
+    if fails:  # one rule is added at once, then the call for the other fails
+        remember(config_file, BUILD_RULE)
+        writer = MemoryAddMeanwhile(
+            [saves({'answer': 1, 'rule': INVOICE_RULE}, {'answer': 1, 'rule': RELEASE_RULE})],
+            config_file,
+        )
+    else:
+        writer = MemoryAddMeanwhile([saves({'answer': 1, 'rule': BUILD_RULE})], config_file)
+
+    result = memory_learn(writer, run_id)
+
+    assert result.exit_code == (1 if fails else 0), result.output
+    learned = [line for line in result.stdout.splitlines() if line.startswith('Learned')]
+    assert learned == [
+        f'Learned rule 3: {INVOICE_RULE}' if fails else f'Learned rule 2: {BUILD_RULE}'
+    ]
+    assert LUNCH_RULE not in result.stdout
+    if fails:
+        assert 'Not every rule from your answers was learned' in result.stderr
+
+
 def test_memory_learn_on_a_run_without_answers_says_so_and_changes_nothing(
     triage, memory_learn, tmp_path
 ):
