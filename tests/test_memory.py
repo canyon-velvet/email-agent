@@ -9,6 +9,7 @@ import dataclasses
 import re
 import sqlite3
 import subprocess
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from email_agent.memory import (
     MemoryRecord,
     MemoryStore,
     NotAMemoryStoreError,
+    RecordChangedError,
     RecordNotFoundError,
 )
 
@@ -299,6 +301,84 @@ def test_a_record_deleted_while_a_search_runs_is_left_out_of_its_results(tmp_pat
 
     assert deleted, 'no delete was slipped in: the search no longer commits after ranking'
     assert [(r.id, r.usage_count) for r in found] == [(kept.id, 1)]
+
+
+# --- the memory writer and you, at the same time (#55) ---
+
+
+def change(store: MemoryStore, use: str, shown: MemoryRecord):
+    """The memory writer's update or delete of `shown`, the record as its model saw it."""
+    if use == 'update':
+        return store.update(shown.id, text=EDITED, why='Refined.', by='writer', expected=shown)
+    return store.delete(shown.id, why='Withdrawn.', by='writer', expected=shown)
+
+
+@pytest.mark.parametrize('use', ['update', 'delete'])
+def test_a_change_to_a_record_as_it_was_read_goes_ahead_though_a_search_counted_it(use, tmp_path):
+    store = MemoryStore(tmp_path / 'memory.db')
+    shown = add_rule(store)
+    store.search('Acme newsletters', limit=5)  # a use isn't a change to what it says
+
+    made = change(store, use, shown)
+
+    assert made.before == dataclasses.replace(shown, usage_count=1)
+    assert len(store.changes()) == 2
+
+
+@pytest.mark.parametrize(
+    'edit',
+    [{'text': 'Keep newsletters from Acme.'}, {'text': RULE, 'origin': 'email_content'}],
+    ids=['new-text', 'new-origin-only'],  # an origin changes where requests may go
+)
+@pytest.mark.parametrize('use', ['update', 'delete'])
+def test_a_change_to_a_record_edited_since_it_was_read_is_refused_and_changes_nothing(
+    use, edit, tmp_path
+):
+    # `memory edit` while the memory writer waited on its model: your edit is newer.
+    store = MemoryStore(tmp_path / 'memory.db')
+    shown = add_rule(store)
+    store.update(shown.id, **edit, why='Changed.', by='memory edit')
+    before = (store.records(), store.changes())
+
+    with pytest.raises(RecordChangedError) as raised:
+        change(store, use, shown)
+
+    assert str(shown.id) in str(raised.value)
+    assert (store.records(), store.changes()) == before
+
+
+def test_the_learning_lock_lets_one_writer_in_at_a_time(tmp_path):
+    path = tmp_path / 'memory' / 'memory.db'
+    order: list[str] = []
+
+    def second() -> None:
+        with MemoryStore(path).learning_lock():
+            order.append('second')
+
+    with MemoryStore(path).learning_lock():
+        waiting = threading.Thread(target=second, daemon=True)
+        waiting.start()
+        waiting.join(0.3)  # time enough to get in, if the lock let it
+        order.append('first')
+    waiting.join(5)
+
+    assert order == ['first', 'second']
+    assert not path.exists()  # the lock is beside the store: taking it makes none
+
+
+def test_the_learning_lock_is_released_when_its_holder_raises(tmp_path):
+    store = MemoryStore(tmp_path / 'memory.db')
+    with pytest.raises(RuntimeError), store.learning_lock():
+        raise RuntimeError('the model call failed')
+    got_in = threading.Event()
+
+    def again() -> None:
+        with store.learning_lock():
+            got_in.set()
+
+    threading.Thread(target=again, daemon=True).start()
+
+    assert got_in.wait(5)
 
 
 def test_the_example_config_keeps_memory_in_a_git_ignored_folder():

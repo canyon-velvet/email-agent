@@ -144,6 +144,16 @@ def test_each_record_a_search_returns_has_its_usage_count_increased(memory):
     assert [record.usage_count for record in found] == [2, 1]  # as they are now
 
 
+def test_a_search_that_isnt_a_use_leaves_every_usage_count_alone(memory):
+    # The memory writer's searches: it compares rules, the agent doesn't follow them (#55).
+    memory.search('Acme newsletters', limit=1)
+    found = memory.search('Acme newsletters', limit=5, count=False)
+
+    counts = {record.text: record.usage_count for record in memory.records()}
+    assert counts == {ACME: 1, CEO: 0, INVOICES: 0, **dict.fromkeys(OTHERS, 0)}
+    assert [record.usage_count for record in found] == [1, 0]
+
+
 def test_a_search_changes_nothing_else(memory):
     # Usage isn't a change to what memory says, so it's not in the change log.
     records, changes = memory.records(), memory.changes()
