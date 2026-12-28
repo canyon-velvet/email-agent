@@ -9,7 +9,7 @@ log and the trace.
 
 import threading
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +35,7 @@ from email_agent.prompts import (
     MEMORY_RECONCILE_CANDIDATE,
     MEMORY_RECONCILE_PROMPT,
     MEMORY_RECONCILE_RECORD,
+    MEMORY_TOOL_REMINDER,
     MEMORY_WRITER_ANSWER,
     MEMORY_WRITER_PROMPT,
 )
@@ -110,6 +111,11 @@ def rule(answer: Any, text: str) -> dict[str, Any]:
 def saves(*rules: dict[str, Any]) -> ModelReply:
     """The writer's model calling save_rules with `rules`."""
     return wants(ToolCall(id='w1', name='save_rules', arguments={'rules': list(rules)}))
+
+
+def says(text: str, stop_reason: StopReason = StopReason.END_TURN) -> ModelReply:
+    """The writer's model answering in words, with no tool call."""
+    return ModelReply(AssistantMessage(text=text), stop_reason, Usage())
 
 
 def operation(candidate: Any, op: str, **fields: Any) -> dict[str, Any]:
@@ -310,7 +316,6 @@ VALID = {'rules': [rule(1, RULE)]}
 @pytest.mark.parametrize(
     'reply',
     [
-        ModelReply(AssistantMessage(text=RULE), StopReason.END_TURN, Usage()),
         wants(ToolCall(id='w1', name='save_rule', arguments=VALID)),
         wants(
             ToolCall(id='w1', name='save_rules', arguments=VALID),
@@ -331,7 +336,6 @@ VALID = {'rules': [rule(1, RULE)]}
         ),
     ],
     ids=[
-        'text-only',
         'wrong-tool',
         'two-calls',
         'no-rules',
@@ -679,6 +683,9 @@ def test_an_operation_the_code_does_not_allow_is_rejected_and_logged(chosen, tmp
     [rejected] = [r for r in rejections if 'operation' in r]
     assert rejected['operation'] == {'record': None, 'rule': None, **chosen}
     assert rejected['reason']
+    # A real candidate's rule goes unsaved, so the rejection names it, to be shown (#59).
+    named = {key: value for key, value in rejected.items() if key == 'rule'}
+    assert named == ({'rule': rule(1, RULE)} if chosen['candidate'] == 1 else {})
     assert added_events(tmp_path, trace, events, 'memory_op') == []
 
 
@@ -702,6 +709,7 @@ def test_a_rule_deleted_by_an_earlier_operation_cannot_be_updated(tmp_path):
     assert [c.action for c in learned] == ['delete']
     [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
     assert rejected['operation']['op'] == 'update' and rejected['reason']
+    assert rejected['rule'] == rule(1, RULE)
 
 
 @pytest.mark.parametrize(
@@ -733,6 +741,7 @@ def test_only_the_first_operation_for_a_candidate_is_applied(second, tmp_path):
     [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
     assert rejected['operation'] == {'record': None, 'rule': None, **second}
     assert rejected['reason']
+    assert 'rule' not in rejected  # its candidate's first operation handled the rule
     assert [op['op'] for op in added_events(tmp_path, trace, events, 'memory_op')] == ['update']
 
 
@@ -832,7 +841,6 @@ VALID_OPS = {'operations': [operation(1, 'no-op')]}
 @pytest.mark.parametrize(
     'reply',
     [
-        ModelReply(AssistantMessage(text='no-op'), StopReason.END_TURN, Usage()),
         wants(ToolCall(id='w2', name='save_rules', arguments={'rules': []})),
         wants(
             ToolCall(id='w2', name='choose_operations', arguments=VALID_OPS),
@@ -852,7 +860,6 @@ VALID_OPS = {'operations': [operation(1, 'no-op')]}
         ),
     ],
     ids=[
-        'text-only',
         'wrong-tool',
         'two-calls',
         'no-operations',
@@ -880,6 +887,78 @@ def test_a_second_reply_that_breaks_the_schema_is_logged_changes_nothing_and_rai
     [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
     assert rejected['reason']
     assert added_events(tmp_path, trace, events, 'memory_op') == []
+
+
+# --- a reply in words (#58) ---
+
+
+def replies_in_words(second: bool) -> tuple[list[ModelReply], str]:
+    """The writer's replies before its reply in words, and the tool that call offers."""
+    return ([saves(rule(1, RULE))], 'choose_operations') if second else ([], 'save_rules')
+
+
+@pytest.mark.parametrize('second', [False, True], ids=['first-call', 'second-call'])
+def test_a_reply_in_words_gets_one_reminder_to_call_the_tool(second, tmp_path):
+    # A model may answer in words, most often when there is nothing to save, and not
+    # every model can be made to call a tool.
+    remember(tmp_path, OLD)  # so RULE is a candidate, for the second call
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+    before, tool = replies_in_words(second)
+    # Sent back as it came, so Claude's thinking blocks go with it.
+    words = replace(
+        says('Nothing new to save.'),
+        message=AssistantMessage(
+            text='Nothing new to save.', provider_data={'claude_content': ['as it came']}
+        ),
+    )
+    answer = chooses(operation(1, 'no-op')) if second else saves()
+
+    learned, writer = learn(trace, events, memory, *before, words, answer)
+
+    assert learned == [] and memory.records()[1:] == []
+    asked, reminded = writer.requests[-2:]
+    # The same conversation, so the same model, continued: append-only.
+    reminder = UserMessage(MEMORY_TOOL_REMINDER.format(tool=tool))
+    assert reminded == replace(asked, messages=(*asked.messages, words.message, reminder))
+    assert memory.has_learned_from(trace.run_id)
+    assert added_events(tmp_path, trace, events, 'memory_rejected') == []
+    requests = added_events(tmp_path, trace, events, 'model_request')
+    assert [len(r['messages']) for r in requests][-2:] == [1, 3]
+    after = read_trace(tmp_path / 'traces', trace.run_id)
+    model_events = [e.type for e in after if e.type.startswith('model_')]
+    assert model_events[-4:] == ['model_request', 'model_reply'] * 2
+
+
+@pytest.mark.parametrize('second', [False, True], ids=['first-call', 'second-call'])
+def test_a_reply_in_words_after_the_reminder_raises_and_leaves_the_run_unmarked(second, tmp_path):
+    remember(tmp_path, OLD)
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+    before, tool = replies_in_words(second)
+    words = says('Nothing new to save.')
+
+    # One reminder only: a third request would find no scripted reply.
+    with pytest.raises(ModelError, match=f'not one {tool} call'):
+        learn(trace, events, memory, *before, words, words)
+
+    assert not memory.has_learned_from(trace.run_id)
+    assert [r.text for r in memory.records()] == [OLD]
+    [rejected] = added_events(tmp_path, trace, events, 'memory_rejected')
+    assert rejected['reason']
+
+
+@pytest.mark.parametrize(
+    'stop',
+    [StopReason.REFUSAL, StopReason.MAX_TOKENS, StopReason.CONTEXT_WINDOW_EXCEEDED],
+    ids=['refused', 'cut-off', 'out-of-context'],
+)
+def test_a_refused_or_cut_off_reply_gets_no_reminder(stop, tmp_path):
+    # Asking again won't change a refusal, and the others ran out of room.
+    trace, events, memory = triage_run(tmp_path, [(BUILD, ASK_BUILD)], [ARCHIVE])
+
+    with pytest.raises(ModelError):
+        learn(trace, events, memory, says('I cannot help with that.', stop))
+
+    assert not memory.has_learned_from(trace.run_id)
 
 
 @pytest.mark.parametrize(
