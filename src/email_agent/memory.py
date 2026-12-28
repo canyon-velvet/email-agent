@@ -6,12 +6,18 @@ and after, why, and by whom. A record and its change are written in one transact
 neither is ever saved without the other. `learned_runs` lists the runs the memory writer
 has finished learning from, so it never learns from one twice. One local file suits a
 single-user, local-first tool: no server, and the file stays on this machine.
+
+The memory writer reads, waits seconds for a model, then writes, so it needs more than
+SQLite's transactions. One writer at a time holds the learning lock, and its updates
+and deletes name the record as its model saw it, so they never overwrite your edit.
 """
 
+import fcntl
 import json
 import re
 import sqlite3
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -69,6 +75,10 @@ class NotAMemoryStoreError(Exception):
 
 class RecordNotFoundError(Exception):
     """No record has this ID: none was made with it, or it was deleted."""
+
+
+class RecordChangedError(Exception):
+    """The record has changed since it was read, so a change based on that read is refused."""
 
 
 @dataclass(frozen=True)
@@ -158,15 +168,23 @@ class MemoryStore:
         return [MemoryRecord(*row) for row in rows]
 
     def update(
-        self, record_id: int, *, text: str, why: str, by: str, origin: DataOrigin | None = None
+        self,
+        record_id: int,
+        *,
+        text: str,
+        why: str,
+        by: str,
+        origin: DataOrigin | None = None,
+        expected: MemoryRecord | None = None,
     ) -> MemoryChange:
         """Replace a record's text, log the change, and return it.
 
         The record keeps its ID, type, source, creation time and usage count, and its
         origin unless `origin` gives a new one; its `updated_at` becomes the change's
-        time. Raises ValueError if `text` is blank, RecordNotFoundError if no record has
-        the ID, and NotAMemoryStoreError if the file is something else; none of them
-        writes anything.
+        time. With `expected`, the record as it was read, raises RecordChangedError if
+        it has changed since, apart from its usage count. Raises ValueError if `text` is
+        blank, RecordNotFoundError if no record has the ID, and NotAMemoryStoreError if
+        the file is something else; none of them writes anything.
         """
         if not text.strip():
             raise ValueError('a memory record needs text')
@@ -185,6 +203,7 @@ class MemoryStore:
                 if row is None:
                     raise RecordNotFoundError(f'No record {record_id}.')
                 before = MemoryRecord(*row)
+                _check_unchanged(before, expected)
                 origin = before.origin if origin is None else origin
                 after = replace(before, text=text, origin=origin, updated_at=now)
                 db.execute(
@@ -208,11 +227,15 @@ class MemoryStore:
             at=now, record_id=record_id, action='update', before=before, after=after, why=why, by=by
         )
 
-    def delete(self, record_id: int, *, why: str, by: str) -> MemoryChange:
+    def delete(
+        self, record_id: int, *, why: str, by: str, expected: MemoryRecord | None = None
+    ) -> MemoryChange:
         """Remove a record, log the change, and return it. Its ID is never used again.
 
-        Raises RecordNotFoundError if no record has the ID, and NotAMemoryStoreError if
-        the file is something else; neither writes anything.
+        With `expected`, the record as it was read, raises RecordChangedError if it has
+        changed since, apart from its usage count. Raises RecordNotFoundError if no record
+        has the ID, and NotAMemoryStoreError if the file is something else; none of them
+        writes anything.
         """
         if not self._is_made():
             raise RecordNotFoundError(f'No record {record_id}.')
@@ -229,6 +252,7 @@ class MemoryStore:
                 if row is None:
                     raise RecordNotFoundError(f'No record {record_id}.')
                 before = MemoryRecord(*row)
+                _check_unchanged(before, expected)
                 after = None
                 db.execute('DELETE FROM records WHERE id = ?', (record_id,))
                 db.execute(
@@ -250,15 +274,16 @@ class MemoryStore:
             for at, record_id, action, before, after, why, by in rows
         ]
 
-    def search(self, query: str, limit: int) -> list[MemoryRecord]:
+    def search(self, query: str, limit: int, *, count: bool = True) -> list[MemoryRecord]:
         """The records that match any word of `query`, best match first, at most `limit`.
 
         Matching ignores case and word endings ("newsletter" finds "newsletters"), and
         ranks by BM25: records that match more of the words, and rarer ones, come first.
         Every word is searched as a plain word, so quotes and search operators in the
         query can't break it. Each record returned has its usage count raised, and comes
-        back with the new count, read in the same transaction that counted it, so a record
-        deleted meanwhile is left out. Raising it is not a change to what memory says, so
+        back with the new count, read in the same transaction that counted it, so a
+        record deleted meanwhile is left out; with `count` false, as for a search that
+        isn't a use, no count is raised. Raising it is not a change to what memory says, so
         it isn't logged and leaves `updated_at` alone. A query with no words, or a store not
         made yet, gives no records; a file that isn't a store raises NotAMemoryStoreError.
         """
@@ -287,10 +312,11 @@ class MemoryStore:
             # afresh and waits for another writer, rather than failing at once.
             db.commit()
             with db:
-                db.executemany(
-                    'UPDATE records SET usage_count = usage_count + 1 WHERE id = ?',
-                    [(i,) for i in ids],
-                )
+                if count:
+                    db.executemany(
+                        'UPDATE records SET usage_count = usage_count + 1 WHERE id = ?',
+                        [(i,) for i in ids],
+                    )
                 rows = db.execute(f'SELECT {COLUMNS} FROM records').fetchall()
         by_id = {row[0]: MemoryRecord(*row) for row in rows}
         return [by_id[i] for i in ids if i in by_id]
@@ -314,6 +340,21 @@ class MemoryStore:
                 db.execute(
                     'INSERT OR IGNORE INTO learned_runs (run_id, at) VALUES (?, ?)', (run_id, now)
                 )
+
+    @contextmanager
+    def learning_lock(self) -> Iterator[None]:
+        """Hold the store for one memory writer at a time: another that asks waits here.
+
+        The lock is a file beside the store, its name with `.lock` added, made with the
+        folder if need be; taking it makes no store. The system releases it when the
+        holder closes the file, or exits, even by a crash, so memory is never left
+        locked. Only writers take it: `memory edit` and the agent's searches don't wait.
+        It isn't reentrant: a holder that asks for it again waits forever.
+        """
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self._path.with_name(f'{self._path.name}.lock'), 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)  # waits; closing the file releases it
+            yield
 
     def has_learned_from(self, run_id: str) -> bool:
         """Whether the memory writer has finished learning from the run `run_id`.
@@ -360,6 +401,15 @@ class MemoryStore:
             application_id = None
         if application_id != APPLICATION_ID:
             raise NotAMemoryStoreError(f'{self._path} is not a memory store')
+
+
+def _check_unchanged(record: MemoryRecord, expected: MemoryRecord | None) -> None:
+    """Raise RecordChangedError if `record`, as stored now, isn't `expected`, as read.
+
+    A use isn't a change: the usage count is left out, since a search raises it.
+    """
+    if expected is not None and replace(record, usage_count=0) != replace(expected, usage_count=0):
+        raise RecordChangedError(f'Record {record.id} has changed since it was read.')
 
 
 def _from_json(text: str | None) -> MemoryRecord | None:
